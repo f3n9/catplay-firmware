@@ -1,0 +1,283 @@
+From b30d62ac35d31db56a1d268d1e500ccd06115d90 Mon Sep 17 00:00:00 2001
+From: CatPlay Custom Build <noreply@github.com>
+Date: Tue, 29 Dec 2026 11:49:56 +0800
+Subject: [PATCH] carplay_tx: enable MFi-SAP /auth-setup for legacy receivers
+
+Enable /auth-setup (et=16) on demand when the remote receiver advertises
+AUDIO_AES_128_MFI_SAP_V1 without HK_PAIRING_AND_ENCRYPT (such as WinCE
+CarPlay plugins like Volvo Lyra), and fall back to unencrypted SETUP if
+/auth-setup is rejected. Modern HomeKit receivers keep the existing fast
+unencrypted SETUP -> /pair-setup upgrade path unchanged.
+
+Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
+---
+ .../src/carplay_tx/transmitter.rs             | 30 ++++--
+ .../src/carplay_tx/transmitter_api.rs         |  3 +
+ carplay/catplay_carplay/tests/transmitter.rs  | 96 +++++++++++++++++++
+ catplay_carplay_tx_gadget/src/client.rs       |  1 +
+ 4 files changed, 124 insertions(+), 6 deletions(-)
+
+diff --git a/carplay/catplay_carplay/src/carplay_tx/transmitter.rs b/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
+index e1e358d..90135d4 100644
+--- a/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
++++ b/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
+@@ -19,7 +19,9 @@ use crate::{
+     },
+     cipher::AirPlayStreamEncryption,
+     clock::{MediaClockProxy, TimingServer},
+-    common::{AIRPLAY_TX_IOS_BUILD, AIRPLAY_TX_IOS_MODEL, AIRPLAY_TX_IOS_VERSION, AIRPLAY_TX_SDK_VERSION, AirPlayEncryptionType},
++    common::{
++        AIRPLAY_TX_IOS_BUILD, AIRPLAY_TX_IOS_MODEL, AIRPLAY_TX_IOS_VERSION, AIRPLAY_TX_SDK_VERSION, AirPlayEncryptionType, AirPlayFeature,
++    },
+     events::{CommandQueue, CommandQueueDrain, EventsServer},
+     keep_alive::KeepAliveClient,
+     msg::{ControllerFeature, InfoMessageResponse, InitialSetup},
+@@ -222,6 +224,7 @@ impl AirPlayTransmitterBootstrapSession {
+         let session = RtspTransmitter::new(AirPlayTransmitterBootstrapSession::new(
+             bootstrap.homekit,
+             bootstrap.remote_homekit_id,
++            bootstrap.remote_features,
+             result_tx,
+             bootstrap.controller_features,
+         ));
+@@ -245,6 +248,7 @@ impl AirPlayTransmitterBootstrapSession {
+     fn new(
+         homekit: HomekitStorageRef,
+         remote_uuid: Option<Uuid>,
++        remote_features: AirPlayFeature,
+         result_tx: BootstrapResultSender,
+         controller_features: Vec<ControllerFeature>,
+     ) -> Self {
+@@ -263,6 +267,12 @@ impl AirPlayTransmitterBootstrapSession {
+             ControllerFeature::IApChannel,
+         ];
+ 
++        // Pre-HomeKit MFi-SAP receivers (such as WinCE CarPlay plugins like Volvo Lyra)
++        // advertise AUDIO_AES_128_MFI_SAP_V1 without HK_PAIRING_AND_ENCRYPT and expect
++        // /auth-setup (et=16) to negotiate the session AES-128 key for screen/audio streams.
++        let wants_auth_setup = remote_features.contains(AirPlayFeature::AUDIO_AES_128_MFI_SAP_V1)
++            && !remote_features.contains(AirPlayFeature::HK_PAIRING_AND_ENCRYPT);
++
+         Self {
+             homekit,
+             remote_uuid,
+@@ -285,7 +295,7 @@ impl AirPlayTransmitterBootstrapSession {
+             // Try to bypass /pair-setup when possible for faster connection.
+             wants_pair_setup: false,
+ 
+-            wants_auth_setup: true,
++            wants_auth_setup,
+ 
+             aes_key: None,
+             aes_key_encrypted: None,
+@@ -334,7 +344,11 @@ impl AirPlayTransmitterBootstrapSession {
+                 debug!("MFi-SAP response {:?}", mfi_sap.response);
+                 self.start_setup_task();
+             }
+-            Err(err) => self.send_result(Err(err)),
++            Err(err) => {
++                warn!("Failed /auth-setup ({err}), falling back to unencrypted SETUP");
++                self.wants_auth_setup = false;
++                self.start_setup_task();
++            }
+         }
+     }
+ 
+@@ -540,9 +554,13 @@ impl EventSink<RtspTransmitterEvent, ()> for AirPlayTransmitterBootstrapSession
+             RtspTransmitterEvent::SetPeerIp(ip) => self.peer_ip = ip,
+             RtspTransmitterEvent::Connected => {
+                 debug!("Connected - starting pairing flow");
+-                self.start_setup_task();
+-                // self.start_auth_setup_task();
+-                // self.start_pair_task();
++                if self.wants_pair_setup {
++                    self.start_pair_task();
++                } else if self.wants_auth_setup {
++                    self.start_auth_setup_task();
++                } else {
++                    self.start_setup_task();
++                }
+             }
+             RtspTransmitterEvent::Encrypted { shared_secret } => {
+                 debug!("Paired - starting SETUP/info flow");
+diff --git a/carplay/catplay_carplay/src/carplay_tx/transmitter_api.rs b/carplay/catplay_carplay/src/carplay_tx/transmitter_api.rs
+index a61d4cd..2557c91 100644
+--- a/carplay/catplay_carplay/src/carplay_tx/transmitter_api.rs
++++ b/carplay/catplay_carplay/src/carplay_tx/transmitter_api.rs
+@@ -6,6 +6,7 @@ use crate::{
+     audio::{AudioPlayerBox, AudioRecorderBox},
+     carplay_tx::TeardownGuard,
+     clock::MediaClockBox,
++    common::AirPlayFeature,
+     events::CommandPending,
+     modes::AirPlayModeState,
+     msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamType},
+@@ -26,6 +27,8 @@ pub struct AirPlayTransmitterBootstrap {
+     pub controller_features: Vec<ControllerFeature>,
+     /// HomeKit UUID of the remote(from Bonjour); used for fast-path in the pairing flow.
+     pub remote_homekit_id: Option<Uuid>,
++    /// AirPlay feature flags advertised by the remote receiver (from Bonjour).
++    pub remote_features: AirPlayFeature,
+ }
+ 
+ #[derive(thiserror::Error, Debug, Clone, PartialEq)]
+diff --git a/carplay/catplay_carplay/tests/transmitter.rs b/carplay/catplay_carplay/tests/transmitter.rs
+index ae0d225..873bdb6 100644
+--- a/carplay/catplay_carplay/tests/transmitter.rs
++++ b/carplay/catplay_carplay/tests/transmitter.rs
+@@ -1,5 +1,6 @@
+ use std::{
+     net::{Ipv4Addr, SocketAddrV4},
++    sync::Arc,
+     time::Duration,
+ };
+ 
+@@ -14,6 +15,8 @@ use catplay_carplay::{
+         sink::{AirPlayReceiver, AirPlayServerShared},
+     },
+     carplay_tx::{AirPlayTransmitterBootstrap, AirPlayTransmitterImpl},
++    cipher::AirPlayStreamEncryption,
++    common::AirPlayFeature,
+     msg::{AudioFormat, AudioType, Display, InfoMessageResponse, StreamType},
+     rtsp_frame::{RtspError, RtspResult},
+     rtsp_session::RtspReceiver,
+@@ -24,6 +27,7 @@ use catplay_carplay::{
+     video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame},
+ };
+ use catplay_hap::HomekitStorageFile;
++use catplay_mfi::{MfiDevice, MfiResult};
+ use catplay_tokio::TcpHelper;
+ use catplay_tracing::logger::setup_test_logger;
+ use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
+@@ -35,6 +39,17 @@ struct MockSink {}
+ struct MockScreenSink {}
+ struct MockRecorder {}
+ struct MockPlayer {}
++struct MockMfiDevice {}
++
++impl MfiDevice for MockMfiDevice {
++    fn read_certificate(&self) -> MfiResult<Vec<u8>> {
++        Ok(vec![0x30, 0x82, 0x02, 0x58])
++    }
++
++    fn generate_challenge_response(&self, challenge: &[u8]) -> MfiResult<Vec<u8>> {
++        Ok(challenge.to_vec())
++    }
++}
+ 
+ impl AudioRecorder for MockRecorder {
+     type Sample = i16;
+@@ -137,6 +152,7 @@ async fn sends_pair_request() {
+         peer_ip: bind,
+         controller_features: vec![],
+         remote_homekit_id: None,
++        remote_features: AirPlayFeature::empty(),
+     };
+     let _transmitter = AirPlayTransmitterImpl::connect(bootstrap).await.unwrap();
+     debug!("Paired!")
+@@ -167,6 +183,7 @@ async fn setups_video_audio_streams() {
+         peer_ip: bind,
+         controller_features: vec![],
+         remote_homekit_id: None,
++        remote_features: AirPlayFeature::empty(),
+     };
+ 
+     let sps_pps: Vec<u8> = vec![
+@@ -209,3 +226,82 @@ async fn setups_video_audio_streams() {
+     // TODO assert result
+     debug!("Paired!")
+ }
++
++#[tokio::test]
++async fn mfi_sap_auth_setup_negotiates_aes_and_skips_for_homekit() {
++    let receiver = AirPlayReceiver::new(
++        "fake_iface",
++        MacAddr6::default(),
++        HomekitStorageFile::memory(),
++        Some(Arc::new(MockMfiDevice {})),
++        AirPlayServerShared::new(),
++        Box::new(MockSink {}),
++        AirPlayReceiverProfile::CarPlay,
++    );
++    let session = RtspReceiver::new(receiver);
++    let (_rx, bind) = TcpHelper::accept_timeout(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 0), Duration::ZERO, session).unwrap();
++
++    // Pre-HomeKit MFi-SAP receiver (e.g. Volvo Lyra: AUDIO_AES_128_MFI_SAP_V1 without HK_PAIRING_AND_ENCRYPT)
++    let bootstrap = AirPlayTransmitterBootstrap {
++        homekit: HomekitStorageFile::memory(),
++        peer_ip: bind,
++        controller_features: vec![],
++        remote_homekit_id: None,
++        remote_features: AirPlayFeature::AUDIO_AES_128_MFI_SAP_V1 | AirPlayFeature::CAR,
++    };
++    let mut transmitter = AirPlayTransmitterImpl::connect(bootstrap).await.unwrap();
++    assert!(matches!(transmitter.raw_streams().cipher, AirPlayStreamEncryption::Aes { .. }));
++
++    // Modern HomeKit receiver advertising both flags skips /auth-setup
++    let receiver_hk = AirPlayReceiver::new(
++        "fake_iface",
++        MacAddr6::default(),
++        HomekitStorageFile::memory(),
++        Some(Arc::new(MockMfiDevice {})),
++        AirPlayServerShared::new(),
++        Box::new(MockSink {}),
++        AirPlayReceiverProfile::CarPlay,
++    );
++    let session_hk = RtspReceiver::new(receiver_hk);
++    let (_rx_hk, bind_hk) =
++        TcpHelper::accept_timeout(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 0), Duration::ZERO, session_hk).unwrap();
++
++    let bootstrap_hk = AirPlayTransmitterBootstrap {
++        homekit: HomekitStorageFile::memory(),
++        peer_ip: bind_hk,
++        controller_features: vec![],
++        remote_homekit_id: None,
++        remote_features: AirPlayFeature::AUDIO_AES_128_MFI_SAP_V1 | AirPlayFeature::HK_PAIRING_AND_ENCRYPT,
++    };
++    let mut transmitter_hk = AirPlayTransmitterImpl::connect(bootstrap_hk).await.unwrap();
++    assert!(matches!(transmitter_hk.raw_streams().cipher, AirPlayStreamEncryption::None));
++}
++
++#[tokio::test]
++async fn mfi_sap_auth_setup_falls_back_when_rejected() {
++    let hk_rx = HomekitStorageFile::memory();
++    let shared = AirPlayServerShared::new();
++
++    // Receiver has no MFi backend (`None`), so `/auth-setup` returns 501 Not Implemented
++    let receiver = AirPlayReceiver::new(
++        "fake_iface",
++        MacAddr6::default(),
++        hk_rx,
++        None,
++        shared,
++        Box::new(MockSink {}),
++        AirPlayReceiverProfile::CarPlay,
++    );
++    let session = RtspReceiver::new(receiver);
++    let (_rx, bind) = TcpHelper::accept_timeout(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 0), Duration::ZERO, session).unwrap();
++
++    let bootstrap = AirPlayTransmitterBootstrap {
++        homekit: HomekitStorageFile::memory(),
++        peer_ip: bind,
++        controller_features: vec![],
++        remote_homekit_id: None,
++        remote_features: AirPlayFeature::AUDIO_AES_128_MFI_SAP_V1,
++    };
++    let mut transmitter = AirPlayTransmitterImpl::connect(bootstrap).await.unwrap();
++    assert!(matches!(transmitter.raw_streams().cipher, AirPlayStreamEncryption::None));
++}
+diff --git a/catplay_carplay_tx_gadget/src/client.rs b/catplay_carplay_tx_gadget/src/client.rs
+index 9316a03..6f282ae 100644
+--- a/catplay_carplay_tx_gadget/src/client.rs
++++ b/catplay_carplay_tx_gadget/src/client.rs
+@@ -93,6 +93,7 @@ impl CarPlayUsbClientGadget {
+             // Features that can be proxied to an iPhone (only enabled towards the iPhone if also enabled by the car).
+             controller_features: vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas],
+             remote_homekit_id: invite.data.pi,
++            remote_features: invite.data.features,
+         };
+ 
+         self.pending_connect
+-- 
+2.56.1
+

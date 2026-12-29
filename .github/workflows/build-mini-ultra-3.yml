@@ -1,0 +1,180 @@
+name: Build Mini Ultra 3 Firmware (Volvo Lyra MFi-SAP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      catplay_ref:
+        description: "catplay-labs/catplay commit or branch to patch"
+        required: true
+        default: "e1cf6b0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-patch:
+    name: Verify patch & run unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libusb-1.0-0-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Clone catplay and apply Volvo Lyra MFi-SAP patch
+        env:
+          CATPLAY_REF: ${{ inputs.catplay_ref || 'e1cf6b0' }}
+        run: |
+          git clone https://github.com/catplay-labs/catplay.git "$RUNNER_TEMP/catplay"
+          git -C "$RUNNER_TEMP/catplay" checkout "$CATPLAY_REF"
+          git -C "$RUNNER_TEMP/catplay" config user.name "CatPlay CI"
+          git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
+          git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
+
+      - name: Run transmitter unit tests & typecheck tx gadget
+        run: |
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test transmitter
+          cargo check --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_tx_gadget
+
+  toolchain:
+    name: Stage 1 - Build Yocto Clang & Rust Toolchain
+    needs: verify-patch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Free runner disk space
+        uses: ./.github/actions/cleanup
+        with:
+          remove-browsers: true
+
+      - name: Clone and patch catplay source
+        env:
+          CATPLAY_REF: ${{ inputs.catplay_ref || 'e1cf6b0' }}
+        run: |
+          git clone https://github.com/catplay-labs/catplay.git "$RUNNER_TEMP/catplay"
+          git -C "$RUNNER_TEMP/catplay" checkout "$CATPLAY_REF"
+          git -C "$RUNNER_TEMP/catplay" config user.name "CatPlay CI"
+          git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
+          git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
+
+      - name: Build native toolchain into sstate-cache
+        run: |
+          python3 .ci/build-fw.py \
+            --firmware-dir "$GITHUB_WORKSPACE" \
+            --catplay-dir "$RUNNER_TEMP/catplay" \
+            --alias anyka \
+            --machine ak3918av130-aic8800d80 \
+            --target clang-native \
+            --target rust-native \
+            --no-keep-container
+
+      - name: Reclaim build tmp/downloads space & archive sstate-cache
+        run: |
+          docker volume rm catplay-bitbake-anyka-downloads || true
+          mkdir -p "$RUNNER_TEMP/sstate-bundle"
+          docker run --rm \
+            -v catplay-bitbake-anyka-sstate-cache:/sstate:ro \
+            -v catplay-bitbake-anyka-cache:/cache \
+            -v "$RUNNER_TEMP/sstate-bundle:/out" \
+            ubuntu:24.04 \
+            bash -ec "rm -rf /cache/build/tmp* && \
+                      tar -cf /out/sstate-cache.tar -C /sstate . && \
+                      if [ -d /cache/build/cache ]; then tar -cf /out/hashserv-cache.tar -C /cache/build/cache .; fi"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anyka-toolchain-sstate
+          path: ${{ runner.temp }}/sstate-bundle/
+          compression-level: 1
+          retention-days: 1
+
+  firmware:
+    name: Stage 2 - Build Mini Ultra 3 Firmware
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Free runner disk space
+        uses: ./.github/actions/cleanup
+        with:
+          remove-browsers: true
+
+      - name: Install 7zip (7zz) for --pack-artifacts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends 7zip
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: anyka-toolchain-sstate
+          path: ${{ runner.temp }}/sstate-bundle
+
+      - name: Restore sstate-cache and hashserv Docker volumes
+        run: |
+          docker volume create catplay-bitbake-anyka-sstate-cache
+          docker volume create catplay-bitbake-anyka-cache
+          docker run --rm \
+            -v catplay-bitbake-anyka-sstate-cache:/sstate \
+            -v catplay-bitbake-anyka-cache:/cache \
+            -v "$RUNNER_TEMP/sstate-bundle:/in:ro" \
+            ubuntu:24.04 \
+            bash -ec "tar -xf /in/sstate-cache.tar -C /sstate && \
+                      if [ -f /in/hashserv-cache.tar ]; then \
+                        mkdir -p /cache/build/cache && \
+                        tar -xf /in/hashserv-cache.tar -C /cache/build/cache; \
+                      fi && \
+                      chown -R $(id -u):$(id -g) /sstate /cache"
+          rm -rf "$RUNNER_TEMP/sstate-bundle"
+
+      - name: Clone and patch catplay source
+        env:
+          CATPLAY_REF: ${{ inputs.catplay_ref || 'e1cf6b0' }}
+        run: |
+          git clone https://github.com/catplay-labs/catplay.git "$RUNNER_TEMP/catplay"
+          git -C "$RUNNER_TEMP/catplay" checkout "$CATPLAY_REF"
+          git -C "$RUNNER_TEMP/catplay" config user.name "CatPlay CI"
+          git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
+          git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
+
+      - name: Build recovery + Mini Ultra 3 firmware bundle
+        run: |
+          python3 .ci/build-fw.py \
+            --firmware-dir "$GITHUB_WORKSPACE" \
+            --catplay-dir "$RUNNER_TEMP/catplay" \
+            --alias anyka \
+            --machines ak3918av130-aic8800d80-recov ak3918av130-aic8800d80 \
+            --no-keep-container \
+            --pack-artifacts \
+            --artifacts-output "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ak3918av130-aic8800d80-volvo-lyra-firmware
+          path: |
+            ${{ runner.temp }}/out/c2a/ak3918av130-aic8800d80.7z
+            ${{ runner.temp }}/out/c2a/ak3918av130-aic8800d80.c2aota.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
