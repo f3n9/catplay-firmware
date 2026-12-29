@@ -1,4 +1,4 @@
-From 7d02d298786ec2a9378552c4bbd1baf6f2b79116 Mon Sep 17 00:00:00 2001
+From 53c9aeb46d61c2dc1c4015016f19a46fb7a64097 Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
 Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, self-healing
@@ -480,7 +480,7 @@ index b4560c9..419e2c2 100644
              last.pts = (Instant::now() + Duration::from_millis(75)).into();
              let _ = a.push_frame(last.clone()).now_or_never();
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
-index 5f91163..3cebd79 100644
+index 5f91163..43411a8 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 @@ -1,4 +1,4 @@
@@ -798,18 +798,18 @@ index 5f91163..3cebd79 100644
 +        let _ = slot_tx.send_replace(CarSessionSlot::Ready(car_tx));
 +
 +        let mut rx_session = waiter.await.unwrap().expect("session should bind once Ready");
-+        let offered = vec![ControllerFeature::CarPlay];
++        let offered = vec![ControllerFeature::AltScreen];
 +        let negotiate_task = tokio::spawn(async move { rx_session.negotiate_features(&offered).await });
 +
 +        match car_rx.next().await {
 +            Some(TxAdapterOp::NegotiateFeatures { offered, enabled }) => {
-+                assert_eq!(offered, vec![ControllerFeature::CarPlay]);
++                assert_eq!(offered, vec![ControllerFeature::AltScreen]);
 +                let _ = enabled.send(offered);
 +            }
 +            _ => panic!("expected NegotiateFeatures forwarded to newly ready car"),
 +        }
 +
-+        assert_eq!(negotiate_task.await.unwrap(), vec![ControllerFeature::CarPlay]);
++        assert_eq!(negotiate_task.await.unwrap(), vec![ControllerFeature::AltScreen]);
 +    }
 +
 +    #[tokio::test]
