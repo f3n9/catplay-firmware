@@ -61,9 +61,12 @@ jobs:
 
       - name: Run unit tests & full c2a typecheck
         run: |
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_bonjour --lib -- raw::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --lib -- --skip clock::media_pll::tests::test_drift_effect
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test plist_dispatch
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test transmitter
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_usb_host --lib
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_rx_gadget --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_tx_gadget --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --lib --no-default-features --features ui -- proxy_rpc::
           cargo check --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --no-default-features --features ui

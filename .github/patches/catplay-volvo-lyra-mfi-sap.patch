@@ -1,59 +1,47 @@
-From 53c9aeb46d61c2dc1c4015016f19a46fb7a64097 Mon Sep 17 00:00:00 2001
+From 3ce443e3e6c2cea2d396be1d4114712ac9172edb Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
-Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, self-healing
- USB/wireless, and seamless dual-screen switch (V2.1)
+Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, dynamic viewAreas, and
+ wireless self-healing (V2.2)
 
-1. On-demand MFi-SAP (`et: 16`) & SPS/PPS re-emission:
-   - Negotiate FairPlay v2.5 MFi-SAP on demand when the head unit advertises
-     `et` containing `16` (Volvo Lyra), while keeping `et: 1` unencrypted for
-     factory Volvo Sensus half-screen CarPlay.
-   - Re-emit `VideoConfig` (SPS/PPS) before forced keyframes so WinCE7 / i.MX6
-     hardware decoders recover cleanly if their surface attached late.
-
-2. Exact MAC matching, receiver preemption, and 3-way USB soft-replug:
-   - Match `/ctrl-int/1/connect` invites by exact 48-bit MAC before port
-     fallback so Sensus and Lyra coexist cleanly on the same head unit IP.
-   - Preempt active Sensus session immediately when Lyra invites, and trigger
-     bounded ConfigFS UDC + `D+` soft-replug on idle invite timeout or repeated
-     short session failures.
-
-3. V2.1 stability & latency hardening:
-   - Bluetooth/Wi-Fi race & SDP anti-stampede: relax `StartingLastConnect`
-     active paging from 100ms to 1800ms, stop paging immediately once inbound
-     Bluetooth iAP2 connects, space mDNS `_airplay._tcp` reannouncements across
-     802.11 DTIM before TCP `/ctrl-int/1/connect`, and kick `CarPlayInviter`
-     immediately when Bluetooth iAP2 Wi-Fi handoff or car readiness completes.
-   - Zero-gap receiver switch (`CarSessionSlot::Switching`): hold incoming
-     iPhone AirPlay RTSP `/info` & `SETUP` across Sensus <-> Lyra preemption
-     instead of rejecting with `CarPlayRxSession::reject()`.
-   - Instrument-cluster `AltScreen` keyframe sync: reset alt-screen SPS/PPS
-     state and request display-UUID keyframes on `ForceKeyFrame` / `RequestUI`.
+- Negotiate MFi-SAP (/auth-setup, et=16) on demand for receivers without HK_PAIRING_AND_ENCRYPT
+- Match CarPlay invites by 48-bit MAC, preempt stale sessions, and self-heal USB D+ on timeouts
+- Forward updateViewArea/showUI/R3 UI commands, persist viewArea overrides across reconnects, and advertise modern iOS TX headers/features for Volvo Lyra dynamic split-screen layout
+- Emit RFC 6762 TTL=0 mDNS Goodbye packets, fix zero-TTL response re-insertion, gate cold-start TCP invites on Bluetooth iAP2 readiness, and add bounded 5s/14s/26s welcome-screen self-healing
 
 Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
 ---
  bluetooth/catplay_iap2_bt/src/lib.rs          |  27 +-
- c2a/catplay_c2a/src/prod_gadget.rs            | 100 ++++--
- .../src/proxy_rpc/alt_screen_manager.rs       |  71 ++++
- c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  |  23 ++
+ c2a/catplay_c2a/src/prod_gadget.rs            | 100 +++-
+ .../src/proxy_rpc/alt_screen_manager.rs       |  71 +++
+ c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  | 253 ++++++++-
  .../src/proxy_rpc/overlay_manager.rs          |   6 +-
- c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    | 249 ++++++++++++--
+ c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    | 249 +++++++--
  c2a/catplay_c2a/src/proxy_rpc/tx_adapter.rs   |   4 +
- .../src/carplay_rx/sink/cp_inviter.rs         |  31 +-
- .../src/carplay_rx/sink/server.rs             |  17 +
- .../src/carplay_tx/transmitter.rs             |  30 +-
+ .../src/carplay_rx/sink/cp_inviter.rs         |  38 +-
+ .../src/carplay_rx/sink/server.rs             |  53 +-
+ .../catplay_carplay/src/carplay_tx/client.rs  |  29 +-
+ .../src/carplay_tx/transmitter.rs             |  48 +-
  .../src/carplay_tx/transmitter_api.rs         |   3 +
  .../src/carplay_tx/transmitter_proxy.rs       |  13 +-
- .../src/ctrl/cp_ctrl_server.rs                | 249 ++++++++++----
- .../src/screen/tx/screen_tx_proxy.rs          |  90 +++++
- carplay/catplay_carplay/tests/transmitter.rs  |  96 ++++++
- catplay_carplay_rx_gadget/src/iap2_session.rs |  39 ++-
- .../src/server_wireless.rs                    |  70 +++-
- catplay_carplay_tx_gadget/src/client.rs       | 320 ++++++++++++++++--
+ carplay/catplay_carplay/src/common/mod.rs     |  17 +-
+ .../src/ctrl/cp_ctrl_server.rs                | 249 ++++++---
+ .../src/msg/commands/command.rs               |  39 +-
+ .../src/msg/commands/command_types.rs         |  31 +-
+ carplay/catplay_carplay/src/msg/enums.rs      |   2 +
+ carplay/catplay_carplay/src/msg/info.rs       |   2 +
+ .../src/rtsp_frame/http_header.rs             |   5 +-
+ .../src/screen/tx/screen_tx_proxy.rs          |  90 ++++
+ carplay/catplay_carplay/tests/transmitter.rs  |  96 ++++
+ catplay_carplay_rx_gadget/src/iap2_session.rs |  39 +-
+ .../src/server_wireless.rs                    | 509 +++++++++++++++---
+ catplay_carplay_tx_gadget/src/client.rs       | 327 +++++++++--
  core/catplay_bonjour/src/bonjour.rs           |   6 +
+ core/catplay_bonjour/src/raw/mdns_backend.rs  | 110 +++-
+ core/catplay_bonjour/src/raw/mdns_coder.rs    |  31 ++
  .../src/carplay_phone_gadget.rs               |  33 +-
- .../src/carplay_phone_gadget_tests.rs         |  52 +++
- 21 files changed, 1330 insertions(+), 199 deletions(-)
+ .../src/carplay_phone_gadget_tests.rs         |  52 ++
+ 30 files changed, 2176 insertions(+), 356 deletions(-)
 
 diff --git a/bluetooth/catplay_iap2_bt/src/lib.rs b/bluetooth/catplay_iap2_bt/src/lib.rs
 index 92ce70f..791f1bf 100644
@@ -409,13 +397,136 @@ index e5582f2..224b55c 100644
 +    }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
-index 491c35d..80cf5c7 100644
+index 491c35d..e6dadfc 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
-@@ -623,6 +623,26 @@ impl CarManager {
-             self.modes.on_peer_change_modes_start(cm);
+@@ -5,7 +5,7 @@ use catplay_carplay::{
+     clock::{MediaClockBox, NtpU64},
+     events::CommandPending,
+     modes::{ChangeModesResponse, ResourceTransferPriority},
+-    msg::{Command, CommandType, ControllerFeature, Display, HidDevice, InfoMessageResponse},
++    msg::{Command, CommandType, ControllerFeature, Display, ExtendedFeature, HidDevice, InfoMessageResponse},
+     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
+     screen::tx::ScreenTransmitProxy,
+     video::Pts,
+@@ -17,7 +17,7 @@ use futures::{FutureExt, future::BoxFuture};
+ use log::{debug, error, info, warn};
+ use macaddr::MacAddr6;
+ use std::{
+-    collections::VecDeque,
++    collections::{HashMap, VecDeque},
+     path::PathBuf,
+     str::FromStr,
+     time::{Duration, Instant},
+@@ -51,6 +51,9 @@ pub struct CarManager {
+     modes: ModesArbiter,
+     initial_screen_steal_attempted: bool,
+     night_mode: bool,
++    /// Tracks the latest `updateViewArea` index per display UUID so dynamic split-screen state
++    /// survives reconnects and reflects any view-area change sent while the iPhone was offline.
++    view_area_overrides: HashMap<String, u64>,
+ 
+     tx_current: Option<LazyAsync<RtspResult<()>>>,
+     tx_queue: VecDeque<BoxFuture<'static, RtspResult<()>>>,
+@@ -113,6 +116,7 @@ impl CarManager {
+             night_mode: *info.night_mode.clone().unwrap_or_default(),
+             modes: ModesArbiter::new(&info.modes),
+             initial_screen_steal_attempted: false,
++            view_area_overrides: Default::default(),
+             error: None,
+             pending_screen_setup: Default::default(),
+             car_state: car,
+@@ -136,6 +140,13 @@ impl CarManager {
+             | CommandType::RequestUI
+             | CommandType::SetNightMode
+             | CommandType::SetLimitedUI
++            | CommandType::ChangeMapZoomLevel
++            | CommandType::UpdateViewArea
++            | CommandType::ShowUI
++            | CommandType::ChangeUIContext
++            | CommandType::UiAppearanceUpdate
++            | CommandType::MapAppearanceUpdate
++            | CommandType::UpdateDisplayPanels
+             | CommandType::HidSendReport => {
+                 warn!("Recovering inflight {} by returning 200 OK", cmd.command().get_type());
+                 cmd.respond_ok();
+@@ -487,13 +498,24 @@ impl CarManager {
+             filter_audio_sample_rates(&mut info.audio_formats, &other.audio_formats);
+             let info_clone = info.clone();
+ 
+-            if !self.iphone_features.contains(&ControllerFeature::AltScreen) {
++            let alt_screen_enabled = self.iphone_features.contains(&ControllerFeature::AltScreen);
++            if !alt_screen_enabled {
+                 // Without altScreen only the main display can be driven. Advertising additional displays (e.g. an instrument cluster)
+                 // anyway makes the iPhone tear down the session right after RECORD.
+                 restrict_to_main_display(&mut other);
+             }
++            apply_view_area_overrides(&mut other.displays, &self.view_area_overrides);
++            let extended_features =
++                merge_extended_features(&info_clone.extended_features, &other.extended_features, alt_screen_enabled);
++            let alt_screen_suggest_ui_urls = if alt_screen_enabled {
++                other.alt_screen_suggest_ui_urls
++            } else {
++                None
++            };
+ 
+             InfoMessageResponse {
++                alt_screen_suggest_ui_urls,
++                extended_features,
+                 hid_devices: other.hid_devices,
+                 hid_languages: other.hid_languages,
+                 right_hand_drive: other.right_hand_drive,
+@@ -528,7 +550,16 @@ impl CarManager {
+         let car = self.car_state.clone();
+ 
+         let proxy = match command.get_type() {
+-            CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode | CommandType::RequestUI => true,
++            CommandType::DuckAudio
++            | CommandType::UnduckAudio
++            | CommandType::HidSetInputMode
++            | CommandType::RequestUI
++            | CommandType::SuggestUI
++            | CommandType::PerformHapticFeedback
++            | CommandType::ChangeUIContext
++            | CommandType::UiAppearanceUpdate
++            | CommandType::MapAppearanceUpdate
++            | CommandType::UpdateDisplayPanels => true,
+             CommandType::DisableBluetooth => {
+                 let command = command.clone();
+                 let task = spawn(async move {
+@@ -619,34 +650,36 @@ impl CarManager {
+             self.night_mode = mode.night_mode;
          }
  
+-        if let Command::ChangeModes(cm) = cmd.command() {
+-            self.modes.on_peer_change_modes_start(cm);
++        if let Command::UpdateViewArea(v) = cmd.command() {
++            self.view_area_overrides
++                .insert(v.uuid.clone(), u64::from(v.view_area_index));
+         }
+ 
+-        #[derive(PartialEq, Eq)]
+-        enum ProxyType {
+-            None,
+-            Proxy,
+-            ProxyFastAck,
++        if let Command::ChangeModes(cm) = cmd.command() {
++            self.modes.on_peer_change_modes_start(cm);
+         }
+ 
+-        pub fn proxy_type(cmd: &Command) -> ProxyType {
+-            match cmd.get_type() {
+-                CommandType::ChangeModes
+-                | CommandType::ForceKeyFrame // TODO
+-                | CommandType::RequestSiri
+-                | CommandType::RequestUI
+-                | CommandType::SetNightMode
+-                | CommandType::SetLimitedUI
+-                | CommandType::ChangeMapZoomLevel => ProxyType::Proxy,
+-                // Some cars won't queue more than one HID command at a time, and waiting for iPhone's response
+-                // generates too much latency.
+-                CommandType::HidSendReport => ProxyType::ProxyFastAck,
+-                _ => ProxyType::None,
 +        match cmd.command() {
 +            Command::ForceKeyFrame(fkf) => {
 +                if fkf
@@ -428,18 +539,20 @@ index 491c35d..80cf5c7 100644
 +                    self.overlay.force_keyframe();
 +                    self.alt_screen.force_keyframe(Some(&phone), true);
 +                }
-+            }
+             }
 +            Command::RequestUI(_) => {
 +                self.overlay.force_keyframe();
 +                self.alt_screen.force_keyframe(Some(&phone), true);
 +            }
 +            _ => {}
-+        }
-+
-         #[derive(PartialEq, Eq)]
-         enum ProxyType {
-             None,
-@@ -692,6 +712,7 @@ impl CarManager {
+         }
+ 
+-        let proxy = proxy_type(cmd.command());
++        let proxy = car_command_proxy_type(cmd.command().get_type());
+ 
+         match proxy {
+             ProxyType::None => {
+@@ -692,6 +725,7 @@ impl CarManager {
              }
              Command::ForceKeyFrame(_) => {
                  self.overlay.force_keyframe();
@@ -447,7 +560,20 @@ index 491c35d..80cf5c7 100644
                  cmd.respond_ok();
              }
              Command::HidSendReport(_) => {
-@@ -707,6 +728,8 @@ impl CarManager {
+@@ -703,10 +737,21 @@ impl CarManager {
+                 self.night_mode = v.night_mode;
+                 cmd.respond_ok();
+             }
++            Command::UpdateViewArea(v) => {
++                info!(
++                    "Caching car updateViewArea while iPhone unconnected: uuid={}, index={}",
++                    v.uuid, v.view_area_index
++                );
++                self.view_area_overrides
++                    .insert(v.uuid.clone(), u64::from(v.view_area_index));
++                cmd.respond_ok();
++            }
+             Command::RequestUI(_) => {
                  warn!("requestUI during overlay!");
                  self.modes.request_ui();
                  self.modes.mark_dirty();
@@ -456,6 +582,180 @@ index 491c35d..80cf5c7 100644
  
                  sleep(Duration::from_millis(100)).await;
                  cmd.respond_ok();
+@@ -716,11 +761,84 @@ impl CarManager {
+     }
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum ProxyType {
++    None,
++    Proxy,
++    ProxyFastAck,
++}
++
++fn car_command_proxy_type(cmd_type: CommandType) -> ProxyType {
++    match cmd_type {
++        CommandType::ChangeModes
++        | CommandType::ForceKeyFrame
++        | CommandType::RequestSiri
++        | CommandType::RequestUI
++        | CommandType::SetNightMode
++        | CommandType::SetLimitedUI
++        | CommandType::ChangeMapZoomLevel
++        | CommandType::UpdateViewArea
++        | CommandType::ShowUI
++        | CommandType::ChangeUIContext
++        | CommandType::UiAppearanceUpdate
++        | CommandType::MapAppearanceUpdate
++        | CommandType::UpdateDisplayPanels => ProxyType::Proxy,
++        // Some cars won't queue more than one HID command at a time, and waiting for iPhone's response
++        // generates too much latency.
++        CommandType::HidSendReport => ProxyType::ProxyFastAck,
++        _ => ProxyType::None,
++    }
++}
++
++fn apply_view_area_overrides(displays: &mut [Display], overrides: &HashMap<String, u64>) {
++    for display in displays {
++        if let Some(&idx) = overrides.get(&display.uuid)
++            && display
++                .view_areas
++                .as_ref()
++                .map_or(true, |areas| (idx as usize) < areas.len())
++        {
++            display.initial_view_area = Some(idx);
++        }
++    }
++}
++
++fn merge_extended_features(
++    base: &[ExtendedFeature],
++    car_features: &[ExtendedFeature],
++    alt_screen_enabled: bool,
++) -> Vec<ExtendedFeature> {
++    let mut merged: Vec<ExtendedFeature> = base
++        .iter()
++        .copied()
++        .filter(|feat| *feat != ExtendedFeature::Invalid)
++        .collect();
++
++    for &feat in car_features {
++        if feat == ExtendedFeature::Invalid {
++            continue;
++        }
++        if feat == ExtendedFeature::AltScreen && !alt_screen_enabled {
++            continue;
++        }
++        if !merged.contains(&feat) {
++            merged.push(feat);
++        }
++    }
++
++    merged
++}
++
+ /// Returns the controller features to enable towards the iPhone.
+ ///
+ /// These features are proxied as-is, so they can only be enabled if the iPhone has offered them and the car has enabled them too.
+ fn negotiate_proxied_features(offered: &[ControllerFeature], car_enabled: &[ControllerFeature]) -> Vec<ControllerFeature> {
+-    const PROXIED_FEATURES: [ControllerFeature; 2] = [ControllerFeature::AltScreen, ControllerFeature::ViewAreas];
++    const PROXIED_FEATURES: [ControllerFeature; 4] = [
++        ControllerFeature::AltScreen,
++        ControllerFeature::ViewAreas,
++        ControllerFeature::CornerMasks,
++        ControllerFeature::FocusTransfer,
++    ];
+ 
+     PROXIED_FEATURES
+         .into_iter()
+@@ -850,4 +968,87 @@ mod tests {
+     fn negotiation_enables_nothing_without_car_features() {
+         assert!(negotiate_proxied_features(&IPHONE_OFFERED, &[]).is_empty());
+     }
++
++    #[test]
++    fn negotiation_enables_corner_masks_and_focus_transfer_when_supported_by_both() {
++        let offered = [
++            ControllerFeature::ViewAreas,
++            ControllerFeature::CornerMasks,
++            ControllerFeature::FocusTransfer,
++        ];
++        let car_enabled = [
++            ControllerFeature::FocusTransfer,
++            ControllerFeature::CornerMasks,
++            ControllerFeature::ViewAreas,
++        ];
++
++        assert_eq!(
++            negotiate_proxied_features(&offered, &car_enabled),
++            vec![
++                ControllerFeature::ViewAreas,
++                ControllerFeature::CornerMasks,
++                ControllerFeature::FocusTransfer,
++            ]
++        );
++    }
++
++    #[test]
++    fn car_command_proxy_forwards_view_area_and_r3_ui_commands() {
++        for cmd_type in [
++            CommandType::UpdateViewArea,
++            CommandType::ShowUI,
++            CommandType::ChangeUIContext,
++            CommandType::UiAppearanceUpdate,
++            CommandType::MapAppearanceUpdate,
++            CommandType::UpdateDisplayPanels,
++        ] {
++            assert_eq!(car_command_proxy_type(cmd_type), ProxyType::Proxy);
++        }
++    }
++
++    #[test]
++    fn view_area_overrides_apply_only_to_valid_indices() {
++        let mut main = display(MAIN_UUID);
++        main.initial_view_area = Some(0);
++        main.view_areas = Some(vec![Default::default(), Default::default()]);
++
++        let mut displays = vec![main];
++        let mut overrides = HashMap::new();
++        overrides.insert(MAIN_UUID.to_string(), 1);
++        apply_view_area_overrides(&mut displays, &overrides);
++        assert_eq!(displays[0].initial_view_area, Some(1));
++
++        overrides.insert(MAIN_UUID.to_string(), 5);
++        apply_view_area_overrides(&mut displays, &overrides);
++        assert_eq!(displays[0].initial_view_area, Some(1));
++    }
++
++    #[test]
++    fn merge_extended_features_gates_alt_screen_and_deduplicates() {
++        let base = [ExtendedFeature::EnhancedRequestCarUI, ExtendedFeature::VocoderInfo];
++        let car = [
++            ExtendedFeature::EnhancedRequestCarUI,
++            ExtendedFeature::AltScreen,
++            ExtendedFeature::HighAccuracyTimeStamps,
++            ExtendedFeature::Invalid,
++        ];
++
++        assert_eq!(
++            merge_extended_features(&base, &car, false),
++            vec![
++                ExtendedFeature::EnhancedRequestCarUI,
++                ExtendedFeature::VocoderInfo,
++                ExtendedFeature::HighAccuracyTimeStamps,
++            ]
++        );
++        assert_eq!(
++            merge_extended_features(&base, &car, true),
++            vec![
++                ExtendedFeature::EnhancedRequestCarUI,
++                ExtendedFeature::VocoderInfo,
++                ExtendedFeature::AltScreen,
++                ExtendedFeature::HighAccuracyTimeStamps,
++            ]
++        );
++    }
+ }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
 index b4560c9..419e2c2 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
@@ -854,7 +1154,7 @@ index 1bf1f07..35d71fc 100644
          // Received over Wi-Fi; blocks RTSP thread
          let os = oneshot::channel();
 diff --git a/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs b/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs
-index 1ef1f8e..2b3f81f 100644
+index 1ef1f8e..0b812ab 100644
 --- a/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs
 +++ b/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs
 @@ -1,7 +1,7 @@
@@ -874,7 +1174,7 @@ index 1ef1f8e..2b3f81f 100644
      _task: AbortOnDropHandle<()>,
  }
  
-@@ -23,20 +24,34 @@ impl CarPlayInviter {
+@@ -23,25 +24,40 @@ impl CarPlayInviter {
      }
  
      pub fn with_bonjour(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle) -> Self {
@@ -911,7 +1211,13 @@ index 1ef1f8e..2b3f81f 100644
  
          // Note that some OEMs in Wi-Fi mode perform their own "stack ranking" if there are multiple phones in the network before inviting ?
  
-@@ -56,8 +71,11 @@ impl CarPlayInviter {
+         debug!("Watching for clients");
+         let mut recv = bonjour.watch::<CarPlayCtrlBonjourEntry>();
++        bonjour.query::<CarPlayCtrlBonjourEntry>();
+ 
+         // Possibly sleep here after watch is started to differentiate between 1 vs >1 phones on first iteration?
+ 
+@@ -56,8 +72,11 @@ impl CarPlayInviter {
                  // This is easily reproducible if Wi-Fi connects before Bluetooth does,
                  // and restarting Wi-Fi on iPhone's side results in immediate connection...
  
@@ -924,7 +1230,19 @@ index 1ef1f8e..2b3f81f 100644
  
                  let client = CarPlayCtrlClient::new(&phone.1.entry);
                  let hostname = &phone.1.entry.meta.hostname;
-@@ -78,6 +96,7 @@ impl CarPlayInviter {
+@@ -71,13 +90,18 @@ impl CarPlayInviter {
+                             match result {
+                                 Ok(_) => { debug!("Invite accepted by {}", hostname); break },
+                                 Err(err) => {
+-                                    debug!("Invite rejected by {}: {err:?}", hostname)
++                                    debug!("Invite rejected by {}: {err:?}", hostname);
++                                    if i + 1 < MAX_ATTEMPTS {
++                                        bonjour.query::<CarPlayCtrlBonjourEntry>();
++                                        sleep(Duration::from_millis(250)).await;
++                                    }
+                                 }
+                             }
+                         }
  
                          Ok(_) = recv.changed() => {
                              debug!("Interrupting, because a change was detected");
@@ -932,7 +1250,7 @@ index 1ef1f8e..2b3f81f 100644
                          }
                      }
                  }
-@@ -85,6 +104,10 @@ impl CarPlayInviter {
+@@ -85,6 +109,10 @@ impl CarPlayInviter {
  
              select! {
                  _ = sleep(RETRY_DELAY) => {}
@@ -944,9 +1262,22 @@ index 1ef1f8e..2b3f81f 100644
                      debug!("Interrupting, because a change was detected");
                  }
 diff --git a/carplay/catplay_carplay/src/carplay_rx/sink/server.rs b/carplay/catplay_carplay/src/carplay_rx/sink/server.rs
-index ffe05c1..ff1c460 100644
+index ffe05c1..eefc709 100644
 --- a/carplay/catplay_carplay/src/carplay_rx/sink/server.rs
 +++ b/carplay/catplay_carplay/src/carplay_rx/sink/server.rs
+@@ -1,10 +1,10 @@
+-use std::{io, sync::Arc};
++use std::{io, sync::Arc, time::Duration};
+ 
+ use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType};
+ use catplay_hap::HomekitStorageRef;
+ use catplay_mfi::MfiDeficeRef;
+ use catplay_tokio::TcpServer;
+-use catplay_util::AsyncShutdown;
++use catplay_util::{AsyncShutdown, sleep};
+ use log::debug;
+ use macaddr::MacAddr6;
+ 
 @@ -14,6 +14,7 @@ use crate::{
          sink::{AirPlayReceiver, AirPlayServerShared, CarPlayInviter},
      },
@@ -955,7 +1286,40 @@ index ffe05c1..ff1c460 100644
      rtsp_session::RtspReceiver,
  };
  
-@@ -114,9 +115,25 @@ impl AirPlayServer {
+@@ -97,6 +98,32 @@ impl AirPlayServer {
+         Ok(())
+     }
+ 
++    /// Sends an mDNS Goodbye (`TTL=0`) for the current `_airplay._tcp` instance, waits across one
++    /// 802.11 DTIM interval so iOS `mDNSResponder` purges the dead session entry, and registers a
++    /// fresh advertisement.
++    pub async fn refresh_advertisement(&mut self) -> io::Result<()> {
++        let Some(bonjour) = self.bonjour.clone() else {
++            return Ok(());
++        };
++
++        let was_inviting = self.inviter.take().is_some();
++        if let Some(old_entry) = self.bonjour_entry.take() {
++            old_entry.close();
++            sleep(Duration::from_millis(130)).await;
++        }
++
++        let entry = AirPlayReceiver::bonjour(self.profile, self.homekit.clone(), self.mac_addr);
++        let handle = bonjour.register::<AirPlayBonjourEntry>(entry, "carplay.local.", "carplay", self.port, &[])?;
++        self.bonjour_entry.replace(handle);
++
++        if was_inviting {
++            self.start_inviting();
++        }
++
++        debug!("AirPlayServer refreshed Bonjour advertisement");
++        Ok(())
++    }
++
+     pub fn start_inviting(&mut self) -> bool {
+         let Some(bonjour) = self.bonjour.as_ref() else {
+             return false;
+@@ -114,14 +141,34 @@ impl AirPlayServer {
          true
      }
  
@@ -981,11 +1345,119 @@ index ffe05c1..ff1c460 100644
  }
  
  impl AsyncShutdown for AirPlayServer {
+     async fn shutdown(&mut self) {
+-        // TODO
++        self.inviter = None;
++        if let Some(entry) = self.bonjour_entry.take() {
++            entry.close();
++        }
++        self.listener_handle = None;
+     }
+ }
+ 
+diff --git a/carplay/catplay_carplay/src/carplay_tx/client.rs b/carplay/catplay_carplay/src/carplay_tx/client.rs
+index 97d0d56..6f01b2c 100644
+--- a/carplay/catplay_carplay/src/carplay_tx/client.rs
++++ b/carplay/catplay_carplay/src/carplay_tx/client.rs
+@@ -42,9 +42,14 @@ impl AirPlayRtspClient {
+         Self { timeout, ..self.clone() }
+     }
+ 
++    fn set_tx_headers(req: &mut RtspRequest) {
++        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        req.set_header(HttpHeader::ProtocolVersion, "1");
++    }
++
+     pub async fn initial_setup(&self, req: InitialSetup) -> RtspResult<InitialSetupResponse> {
+         let mut req = RtspRequest::with_plist(RtspMethod::Setup, "/setup", req)?;
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         let resp = self
+             .rtsp
+             .request_timeout(req, self.timeout)
+@@ -56,7 +61,7 @@ impl AirPlayRtspClient {
+ 
+     pub async fn setup(&self, req: Setup) -> RtspResult<SetupResponse> {
+         let mut req = RtspRequest::with_plist(RtspMethod::Setup, "/", req)?;
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         let resp = self
+             .rtsp
+             .request_timeout(req, self.timeout)
+@@ -67,8 +72,12 @@ impl AirPlayRtspClient {
+     }
+ 
+     pub async fn info(&self) -> RtspResult<InfoMessageResponse> {
+-        let mut req = RtspRequest::with_plist(RtspMethod::Get, "/info", InfoMessage::default())?;
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        self.info_with_req(InfoMessage::default()).await
++    }
++
++    pub async fn info_with_req(&self, info_req: InfoMessage) -> RtspResult<InfoMessageResponse> {
++        let mut req = RtspRequest::with_plist(RtspMethod::Get, "/info", info_req)?;
++        Self::set_tx_headers(&mut req);
+         let resp = self
+             .rtsp
+             .request_timeout(req, Self::INFO_TIMEOUT)
+@@ -80,7 +89,7 @@ impl AirPlayRtspClient {
+ 
+     pub async fn teardown(&self, req: TeardownPayload) -> RtspResult<()> {
+         let mut req = RtspRequest::with_plist(RtspMethod::Teardown, "/", req)?;
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         let _resp = self.rtsp.request_timeout(req, self.timeout).await?.ok()?;
+ 
+         Ok(())
+@@ -88,7 +97,7 @@ impl AirPlayRtspClient {
+ 
+     pub async fn record(&self) -> RtspResult<()> {
+         let mut req = RtspRequest::new(RtspMethod::Record, "/");
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         let _resp = self.rtsp.request_timeout(req, self.timeout).await?.ok()?;
+ 
+         Ok(())
+@@ -98,7 +107,7 @@ impl AirPlayRtspClient {
+         let ev = cmd.serialize().map_err(RtspError::SerializationFailed)?;
+         let mut req = RtspRequest::with_payload(RtspMethod::Post, "/command", &ev[..]);
+         req.set_header(HttpHeader::ContentType, "application/x-apple-binary-plist");
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         let resp = self.rtsp.request_timeout(req, self.timeout);
+ 
+         Ok(resp)
+@@ -106,7 +115,7 @@ impl AirPlayRtspClient {
+ 
+     pub async fn feedback(&self) -> RtspResult<()> {
+         let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         let _resp = self.rtsp.request_timeout(req, self.timeout).await?.ok()?;
+ 
+         Ok(())
+@@ -114,7 +123,7 @@ impl AirPlayRtspClient {
+ 
+     pub async fn feedback_payload(&self) -> RtspResult<Option<FeedbackPayload>> {
+         let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         let resp = self.rtsp.request_timeout(req, self.timeout).await?.ok()?;
+ 
+         if resp.payload.is_empty() {
+@@ -126,7 +135,7 @@ impl AirPlayRtspClient {
+ 
+     pub fn feedback_throwaway(&self) {
+         let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
+-        req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
++        Self::set_tx_headers(&mut req);
+         drop(self.rtsp.request(req));
+     }
+ 
 diff --git a/carplay/catplay_carplay/src/carplay_tx/transmitter.rs b/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
-index e1e358d..90135d4 100644
+index e1e358d..818ecfc 100644
 --- a/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
 +++ b/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
-@@ -19,7 +19,9 @@ use crate::{
+@@ -19,10 +19,12 @@ use crate::{
      },
      cipher::AirPlayStreamEncryption,
      clock::{MediaClockProxy, TimingServer},
@@ -995,7 +1467,11 @@ index e1e358d..90135d4 100644
 +    },
      events::{CommandQueue, CommandQueueDrain, EventsServer},
      keep_alive::KeepAliveClient,
-     msg::{ControllerFeature, InfoMessageResponse, InitialSetup},
+-    msg::{ControllerFeature, InfoMessageResponse, InitialSetup},
++    msg::{ControllerFeature, InfoMessage, InfoMessageResponse, InitialSetup},
+     rtsp_frame::{RtspError, RtspQueue},
+     rtsp_session::{RtspTransmitter, RtspTransmitterCallback, RtspTransmitterEvent, RtspTransmitterHandle},
+ };
 @@ -222,6 +224,7 @@ impl AirPlayTransmitterBootstrapSession {
          let session = RtspTransmitter::new(AirPlayTransmitterBootstrapSession::new(
              bootstrap.homekit,
@@ -1047,7 +1523,31 @@ index e1e358d..90135d4 100644
          }
      }
  
-@@ -540,9 +554,13 @@ impl EventSink<RtspTransmitterEvent, ()> for AirPlayTransmitterBootstrapSession
+@@ -418,8 +432,22 @@ impl AirPlayTransmitterBootstrapSession {
+         let info_start = Instant::now();
+         // Get /info
+         debug!("Getting /info ...");
++        let info_req = if resp.enabled_features.contains(&ControllerFeature::AltScreen)
++            && controller_features.contains(&ControllerFeature::AltScreen)
++        {
++            InfoMessage {
++                qualifier: None,
++                alt_screen_urls: Some(vec![
++                    "maps:/car/instrumentcluster/map".into(),
++                    "maps:/car/instrumentcluster/instructioncard".into(),
++                    "maps:/car/instrumentcluster".into(),
++                ]),
++            }
++        } else {
++            InfoMessage::default()
++        };
+         let info = client
+-            .info()
++            .info_with_req(info_req)
+             .map_err(AirPlayTransmitterBootstrapError::FailedInfo)
+             .await?;
+         debug!("Got info: {info:?}");
+@@ -540,9 +568,13 @@ impl EventSink<RtspTransmitterEvent, ()> for AirPlayTransmitterBootstrapSession
              RtspTransmitterEvent::SetPeerIp(ip) => self.peer_ip = ip,
              RtspTransmitterEvent::Connected => {
                  debug!("Connected - starting pairing flow");
@@ -1116,6 +1616,32 @@ index d3d43a1..a5b0f8f 100644
          }
      }
  
+diff --git a/carplay/catplay_carplay/src/common/mod.rs b/carplay/catplay_carplay/src/common/mod.rs
+index 6cec0e2..79f8dda 100644
+--- a/carplay/catplay_carplay/src/common/mod.rs
++++ b/carplay/catplay_carplay/src/common/mod.rs
+@@ -8,16 +8,9 @@ pub use os_build_version::*;
+ 
+ pub const AIRPLAY_SDK_VERSION: &str = "320.20";
+ 
+-// pub const AIRPLAY_TX_SDK_VERSION: &str = "925.5.1";
+-// pub const AIRPLAY_TX_SDK_USER_AGENT: &str = "AirPlay/925.5.1";
+-// pub const AIRPLAY_TX_IOS_BUILD: &str = "23A355";
+-// pub const AIRPLAY_TX_IOS_VERSION: &str = "26.0.1";
+-// pub const AIRPLAY_TX_IOS_MODEL: &str = "iPhone16,2";
+-// pub const AIRPLAY_TX_IOS_BOARD: &str = "D84AP";
+-
+-pub const AIRPLAY_TX_SDK_VERSION: &str = "566.25.21";
+-pub const AIRPLAY_TX_SDK_USER_AGENT: &str = "AirPlay/566.25.21";
+-pub const AIRPLAY_TX_IOS_BUILD: &str = "19A404";
+-pub const AIRPLAY_TX_IOS_VERSION: &str = "15.0.2";
+-pub const AIRPLAY_TX_IOS_MODEL: &str = "iPhone8.1";
++pub const AIRPLAY_TX_SDK_VERSION: &str = "925.5.1";
++pub const AIRPLAY_TX_SDK_USER_AGENT: &str = "AirPlay/925.5.1";
++pub const AIRPLAY_TX_IOS_BUILD: &str = "23A355";
++pub const AIRPLAY_TX_IOS_VERSION: &str = "26.0.1";
++pub const AIRPLAY_TX_IOS_MODEL: &str = "iPhone16,2";
+ pub const AIRPLAY_TX_IOS_BOARD: &str = "D84AP";
 diff --git a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs b/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
 index 0bbf3b7..d0dc174 100644
 --- a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
@@ -1436,6 +1962,217 @@ index 0bbf3b7..d0dc174 100644
 +        assert_eq!(fallback.entry.meta.instance_name, "My Volvo Car");
 +    }
  }
+diff --git a/carplay/catplay_carplay/src/msg/commands/command.rs b/carplay/catplay_carplay/src/msg/commands/command.rs
+index 53049b5..935bf35 100644
+--- a/carplay/catplay_carplay/src/msg/commands/command.rs
++++ b/carplay/catplay_carplay/src/msg/commands/command.rs
+@@ -11,7 +11,7 @@ use crate::{
+         CommandSetNightMode, CommandShowUI, CommandSuggestUI, CommandType, CommandUnduckAudio, CommandUpdateViewArea,
+     },
+ };
+-use catplay_plist::{CachingSerializer, PlistError, PlistResult, to_writer_binary};
++use catplay_plist::{CachingSerializer, Dictionary, PlistError, PlistResult, to_writer_binary};
+ 
+ use super::command_registry::CommandError;
+ 
+@@ -33,6 +33,11 @@ pub enum Command {
+     SuggestUI(CommandSuggestUI),
+     UpdateViewArea(CommandUpdateViewArea),
+     ChangeMapZoomLevel(CommandChangeMapZoomLevel),
++    ChangeUIContext(Dictionary),
++    UiAppearanceUpdate(Dictionary),
++    MapAppearanceUpdate(Dictionary),
++    UpdateDisplayPanels(Dictionary),
++    PerformHapticFeedback(Dictionary),
+ 
+     IApSendMessage(CommandIApSendMessage),
+ }
+@@ -56,6 +61,11 @@ impl Command {
+             Command::SuggestUI(_) => CommandType::SuggestUI,
+             Command::UpdateViewArea(_) => CommandType::UpdateViewArea,
+             Command::ChangeMapZoomLevel(_) => CommandType::ChangeMapZoomLevel,
++            Command::ChangeUIContext(_) => CommandType::ChangeUIContext,
++            Command::UiAppearanceUpdate(_) => CommandType::UiAppearanceUpdate,
++            Command::MapAppearanceUpdate(_) => CommandType::MapAppearanceUpdate,
++            Command::UpdateDisplayPanels(_) => CommandType::UpdateDisplayPanels,
++            Command::PerformHapticFeedback(_) => CommandType::PerformHapticFeedback,
+             Command::IApSendMessage(_) => CommandType::IApSendMessage,
+         }
+     }
+@@ -119,6 +129,11 @@ impl Command {
+             CommandType::SuggestUI => params.decode().map(Command::SuggestUI),
+             CommandType::UpdateViewArea => params.decode().map(Command::UpdateViewArea),
+             CommandType::ChangeMapZoomLevel => params.decode().map(Command::ChangeMapZoomLevel),
++            CommandType::ChangeUIContext => params.decode().map(Command::ChangeUIContext),
++            CommandType::UiAppearanceUpdate => params.decode().map(Command::UiAppearanceUpdate),
++            CommandType::MapAppearanceUpdate => params.decode().map(Command::MapAppearanceUpdate),
++            CommandType::UpdateDisplayPanels => params.decode().map(Command::UpdateDisplayPanels),
++            CommandType::PerformHapticFeedback => params.decode().map(Command::PerformHapticFeedback),
+             CommandType::IApSendMessage => params.decode().map(Command::IApSendMessage),
+             CommandType::HidSendReport => params.decode().map(Command::HidSendReport),
+         }
+@@ -157,6 +172,11 @@ impl Encode for Command {
+             Command::SuggestUI(data) => entry(b, &mut map, "params", data)?,
+             Command::UpdateViewArea(data) => entry(b, &mut map, "params", data)?,
+             Command::ChangeMapZoomLevel(data) => entry(b, &mut map, "params", data)?,
++            Command::ChangeUIContext(data)
++            | Command::UiAppearanceUpdate(data)
++            | Command::MapAppearanceUpdate(data)
++            | Command::UpdateDisplayPanels(data)
++            | Command::PerformHapticFeedback(data) => entry(b, &mut map, "params", data)?,
+             Command::IApSendMessage(data) => entry(b, &mut map, "params", data)?,
+         }
+ 
+@@ -393,4 +413,21 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn test_r3_ui_commands_round_trip() {
++        let mut params = Dictionary::new();
++        params.insert("uuid".into(), "main-display".into());
++        params.insert("appearance".into(), Value::from(1u64));
++
++        for (wire_name, cmd) in [
++            ("changeUIContext", Command::ChangeUIContext(params.clone())),
++            ("uiAppearanceUpdate", Command::UiAppearanceUpdate(params.clone())),
++            ("mapAppearanceUpdate", Command::MapAppearanceUpdate(params.clone())),
++            ("updateDisplayPanels", Command::UpdateDisplayPanels(params.clone())),
++            ("performHapticFeedback", Command::PerformHapticFeedback(params.clone())),
++        ] {
++            assert_command_wire(wire_name, params.clone(), cmd);
++        }
++    }
+ }
+diff --git a/carplay/catplay_carplay/src/msg/commands/command_types.rs b/carplay/catplay_carplay/src/msg/commands/command_types.rs
+index 06addcf..b6b85f3 100644
+--- a/carplay/catplay_carplay/src/msg/commands/command_types.rs
++++ b/carplay/catplay_carplay/src/msg/commands/command_types.rs
+@@ -26,15 +26,11 @@ pub enum CommandType {
+     ShowUI,
+     SuggestUI,
+     UpdateViewArea,
+-    // updateVehicleInformation
+-    // flushAudio
+-    // performHapticFeedback
+-    // hidSetReport
+-    // updateDisplayPanels
+-    // updateVocoderInfo
+-    // changeUIContext
+-    // uiAppearanceUpdate
+-    // mapAppearanceUpdate
++    ChangeUIContext,
++    UiAppearanceUpdate,
++    MapAppearanceUpdate,
++    UpdateDisplayPanels,
++    PerformHapticFeedback,
+ }
+ 
+ impl std::fmt::Display for CommandType {
+@@ -72,6 +68,11 @@ impl FromStr for CommandType {
+             "showUI" => CommandType::ShowUI,
+             "suggestUI" => CommandType::SuggestUI,
+             "updateViewArea" => CommandType::UpdateViewArea,
++            "changeUIContext" => CommandType::ChangeUIContext,
++            "uiAppearanceUpdate" => CommandType::UiAppearanceUpdate,
++            "mapAppearanceUpdate" => CommandType::MapAppearanceUpdate,
++            "updateDisplayPanels" => CommandType::UpdateDisplayPanels,
++            "performHapticFeedback" => CommandType::PerformHapticFeedback,
+             _ => return Err(()),
+         };
+         Ok(ret)
+@@ -84,6 +85,11 @@ impl AsRef<str> for CommandType {
+             CommandType::ShowUI => "showUI",
+             CommandType::SuggestUI => "suggestUI",
+             CommandType::UpdateViewArea => "updateViewArea",
++            CommandType::ChangeUIContext => "changeUIContext",
++            CommandType::UiAppearanceUpdate => "uiAppearanceUpdate",
++            CommandType::MapAppearanceUpdate => "mapAppearanceUpdate",
++            CommandType::UpdateDisplayPanels => "updateDisplayPanels",
++            CommandType::PerformHapticFeedback => "performHapticFeedback",
+             CommandType::DuckAudio => "duckAudio",
+             CommandType::UnduckAudio => "unduckAudio",
+             CommandType::DisableBluetooth => "disableBluetooth",
+@@ -106,6 +112,7 @@ impl CommandType {
+     pub fn direction(&self) -> CommandDirection {
+         match self {
+             CommandType::SuggestUI
++            | CommandType::PerformHapticFeedback
+             | CommandType::DuckAudio
+             | CommandType::UnduckAudio
+             | CommandType::DisableBluetooth
+@@ -123,7 +130,11 @@ impl CommandType {
+             | CommandType::SetLimitedUI
+             | CommandType::ChangeMapZoomLevel => CommandDirection::FromAccessory,
+ 
+-            CommandType::IApSendMessage => CommandDirection::Bidirectional,
++            CommandType::ChangeUIContext
++            | CommandType::UiAppearanceUpdate
++            | CommandType::MapAppearanceUpdate
++            | CommandType::UpdateDisplayPanels
++            | CommandType::IApSendMessage => CommandDirection::Bidirectional,
+         }
+     }
+ }
+diff --git a/carplay/catplay_carplay/src/msg/enums.rs b/carplay/catplay_carplay/src/msg/enums.rs
+index 7153a19..200f882 100644
+--- a/carplay/catplay_carplay/src/msg/enums.rs
++++ b/carplay/catplay_carplay/src/msg/enums.rs
+@@ -38,6 +38,8 @@ plist_enum! {
+         /// Specifies that the accessory supports accurate audio timestamps
+         #[plist(rename = "ProvidesHighAccuracyTimeStamps")]
+         HighAccuracyTimeStamps,
++        #[plist(rename = "altScreen")]
++        AltScreen,
+ 
+         #[plist(other)]
+         #[default]
+diff --git a/carplay/catplay_carplay/src/msg/info.rs b/carplay/catplay_carplay/src/msg/info.rs
+index 7f2009b..132f366 100644
+--- a/carplay/catplay_carplay/src/msg/info.rs
++++ b/carplay/catplay_carplay/src/msg/info.rs
+@@ -27,6 +27,8 @@ plist_struct! {
+ 
+ plist_struct! {
+     pub struct InfoMessageResponse {
++        #[plist(rename = "altScreenSuggestUIURLs")]
++        pub alt_screen_suggest_ui_urls: Option<Vec<String>>,
+         pub audio_formats: Vec<AudioFormatStruct>,
+         pub audio_latencies: Vec<AudioLatency>,
+         #[plist(rename = "bluetoothIDs", default)]
+diff --git a/carplay/catplay_carplay/src/rtsp_frame/http_header.rs b/carplay/catplay_carplay/src/rtsp_frame/http_header.rs
+index 8ea238c..f441783 100644
+--- a/carplay/catplay_carplay/src/rtsp_frame/http_header.rs
++++ b/carplay/catplay_carplay/src/rtsp_frame/http_header.rs
+@@ -34,6 +34,7 @@ pub enum HttpHeader {
+     HomeKitPairing,
+     EncryptionType,
+     PairDerive,
++    ProtocolVersion,
+ 
+     Other(RtspString),
+ }
+@@ -69,6 +70,7 @@ impl HttpHeader {
+             Self::HomeKitPairing => "X-Apple-HKP",
+             Self::EncryptionType => "X-Apple-ET",
+             Self::PairDerive => "X-Apple-PD",
++            Self::ProtocolVersion => "X-Apple-ProtocolVersion",
+ 
+             Self::Other(str) => str.as_str(),
+         }
+@@ -117,9 +119,10 @@ impl FromStr for HttpHeader {
+             "WWW-Authenticate" => Ok(Self::WWWAuthenticate),
+ 
+             "AirPlay-Receiver-Device-ID" => Ok(Self::AirPlayReceiverDeviceID),
+-            "X-Apple-HKP" => Ok(Self::EncryptionType),
++            "X-Apple-HKP" => Ok(Self::HomeKitPairing),
+             "X-Apple-ET" => Ok(Self::EncryptionType),
+             "X-Apple-PD" => Ok(Self::PairDerive),
++            "X-Apple-ProtocolVersion" => Ok(Self::ProtocolVersion),
+ 
+             v => Ok(Self::Other(v.to_string().into())),
+             // _ => Err(()),
 diff --git a/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs b/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs
 index 46cceb9..1a6d9a5 100644
 --- a/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs
@@ -1769,13 +2506,14 @@ index ac1d9de..138e6a2 100644
          }
  
 diff --git a/catplay_carplay_rx_gadget/src/server_wireless.rs b/catplay_carplay_rx_gadget/src/server_wireless.rs
-index 7e3b26c..a37c80a 100644
+index 7e3b26c..6f4eda5 100644
 --- a/catplay_carplay_rx_gadget/src/server_wireless.rs
 +++ b/catplay_carplay_rx_gadget/src/server_wireless.rs
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,10 @@
  use std::{
      fs, io,
 -    sync::Arc,
++    process::Command as ProcessCommand,
 +    sync::{
 +        Arc,
 +        atomic::{AtomicBool, Ordering},
@@ -1783,7 +2521,7 @@ index 7e3b26c..a37c80a 100644
      time::{Duration, Instant},
  };
  
-@@ -13,7 +16,8 @@ use catplay_iap2_bt::{BluetoothError, BluetoothManager};
+@@ -13,13 +17,22 @@ use catplay_iap2_bt::{BluetoothError, BluetoothManager};
  use catplay_iap2_usb::{GadgetError, NcmHelper};
  use catplay_mfi::MfiDeficeRef;
  use catplay_util::{
@@ -1793,31 +2531,183 @@ index 7e3b26c..a37c80a 100644
  };
  use log::{debug, error, info, trace, warn};
  use macaddr::MacAddr6;
-@@ -54,6 +58,8 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
+ 
+ use crate::{CarPlayServerSession, CarPlaySessionIdentity};
+ 
++struct ActiveFlagGuard(Arc<AtomicBool>);
++
++impl Drop for ActiveFlagGuard {
++    fn drop(&mut self) {
++        self.0.store(false, Ordering::Release);
++    }
++}
++
+ /// CarPlay HeadUnit (Wireless)
+ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
+     // AirPlay server
+@@ -28,6 +41,7 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
+     bluetooth: Option<BluetoothManager>,
+     last_bt_peer: Option<MacAddr6>,
+     last_bt_peer_task: Option<AbortOnDropHandle<()>>,
++    bt_pager_active: Arc<AtomicBool>,
+     name: String,
+ 
+     hci: String,
+@@ -54,6 +68,16 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
      bt_last_connect_cache_file: Option<String>,
      bt_last_connect_cache_loaded: bool,
  
 +    wireless_wakeup: Notify,
 +    invite_kick_pending: Arc<AtomicBool>,
++    bt_wireless_ready_seen: Arc<AtomicBool>,
++    server_started_at: Option<Instant>,
++    session_was_active: bool,
++    had_completed_session: bool,
++    deferred_for_bt_gate: bool,
++    needs_advertisement_refresh: bool,
++    inviting_since: Option<Instant>,
++    inviting_recovery_stage: u8,
      burst_wakeups: bool,
  }
  
-@@ -97,6 +103,8 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+@@ -78,6 +102,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+             Self {
+                 last_bt_peer: None,
+                 last_bt_peer_task: None,
++                bt_pager_active: Arc::new(AtomicBool::new(false)),
+                 name: name.into(),
+                 server: None,
+                 bluetooth: None,
+@@ -97,6 +122,16 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                  last_mac: None,
                  bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                  bt_last_connect_cache_loaded: false,
 +                wireless_wakeup: Notify::new(),
 +                invite_kick_pending: Arc::new(AtomicBool::new(false)),
++                bt_wireless_ready_seen: Arc::new(AtomicBool::new(false)),
++                server_started_at: None,
++                session_was_active: false,
++                had_completed_session: false,
++                deferred_for_bt_gate: false,
++                needs_advertisement_refresh: false,
++                inviting_since: None,
++                inviting_recovery_stage: 0,
                  burst_wakeups: false,
              },
              Ok(LocalState::Initial),
-@@ -226,7 +234,15 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+@@ -197,12 +232,12 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+     }
+ 
+     fn sync_bt_last_connect(&mut self) {
+-        let last_connect = self.get_bt_last_connect();
+-        if let Some(file) = self.bt_last_connect_cache_file.as_ref() {
+-            let Some(last_connect) = last_connect else {
+-                return;
+-            };
++        let Some(last_connect) = self.get_bt_last_connect() else {
++            return;
++        };
++        self.last_bt_peer.replace(last_connect);
+ 
++        if let Some(file) = self.bt_last_connect_cache_file.as_ref() {
+             let mac = last_connect.to_string();
+             if fs::read_to_string(file).is_ok_and(|current| current.trim() == mac) {
+                 return;
+@@ -215,6 +250,82 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+         }
+     }
+ 
++    fn is_bt_pager_running(&self) -> bool {
++        self.last_bt_peer_task.is_some() && self.bt_pager_active.load(Ordering::Acquire)
++    }
++
++    fn stop_bt_peer_pager(&mut self) {
++        self.last_bt_peer_task.take();
++        self.bt_pager_active.store(false, Ordering::Release);
++    }
++
++    fn ensure_bt_peer_pager(&mut self, peer_mac: MacAddr6, initial_delay: Duration) {
++        if self.is_bt_pager_running() {
++            return;
++        }
++        self.last_bt_peer_task.take();
++        let Some(bt) = self.bluetooth.as_ref() else {
++            return;
++        };
++
++        let connected_peers = bt.connected_peers_handle();
++        let hci = self.hci.clone();
++        let active_flag = self.bt_pager_active.clone();
++        active_flag.store(true, Ordering::Release);
++
++        let task = spawn(async move {
++            let _guard = ActiveFlagGuard(active_flag);
++            const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
++            // BlueZ Page + SDP inquiry takes ~3.5-5s when an iPhone is still waiting out its old
++            // ACL Supervision Timeout. Spacing retries by 4.5s after an initial grace delay
++            // avoids overlapping `SDP record: Operation already in progress` collisions.
++            const INVITE_RETRY: Duration = Duration::from_millis(4500);
++            const INVITE_RETRY_SLOW: Duration = Duration::from_millis(10000);
++
++            if !initial_delay.is_zero() {
++                sleep(initial_delay).await;
++            }
++
++            let invite_deadline = Instant::now() + INVITE_DEADLINE;
++            let mut last_err = None;
++            let mut slow = false;
++
++            loop {
++                if connected_peers.lock().unwrap().contains(&peer_mac) {
++                    info!("iPhone peer {peer_mac} already connected over Bluetooth iAP2; stopping active paging");
++                    return;
++                }
++
++                match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
++                    Ok(_) => {
++                        info!("Successful reconnect to iPhone peer {peer_mac}");
++                        return;
++                    }
++                    Err(err) => {
++                        last_err.replace(err);
++                    }
++                }
++
++                let remaining = invite_deadline.saturating_duration_since(Instant::now());
++                if remaining.is_zero() {
++                    if !slow {
++                        slow = true;
++                        if let Some(err) = last_err.as_ref() {
++                            warn!(
++                                "Failed to reconnect to iPhone peer {peer_mac} before invite deadline: {err:?}; retrying every {INVITE_RETRY_SLOW:?}"
++                            );
++                        }
++                    }
++                    sleep(INVITE_RETRY_SLOW).await;
++                    continue;
++                }
++
++                sleep(remaining.min(INVITE_RETRY)).await;
++            }
++        });
++        self.last_bt_peer_task.replace(task);
++    }
++
+     fn find_active_session(&mut self) -> Option<AirPlayReceiverHandleRef> {
+         if let Some(session) = self.shared.borrow()
+             && self.iface == session.iface()
+@@ -226,7 +337,20 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
      }
  
      pub fn set_invites_blocked(&mut self, blocked: bool) {
 -        self.invites_blocked = blocked;
 +        if self.invites_blocked != blocked {
 +            self.invites_blocked = blocked;
++            if !blocked {
++                self.needs_advertisement_refresh = true;
++                self.inviting_since = None;
++                self.inviting_recovery_stage = 0;
++            }
 +            self.wireless_wakeup.notify();
 +        }
 +    }
@@ -1828,7 +2718,22 @@ index 7e3b26c..a37c80a 100644
      }
  }
  
-@@ -241,14 +257,17 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
+@@ -235,20 +359,31 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
+         self.server.take().shutdown().await;
+ 
+         self.bluetooth.take();
+-        self.last_bt_peer_task.take();
++        self.stop_bt_peer_pager();
++        self.bt_wireless_ready_seen.store(false, Ordering::Release);
++        self.server_started_at = None;
++        self.session_was_active = false;
++        self.had_completed_session = false;
++        self.deferred_for_bt_gate = false;
++        self.needs_advertisement_refresh = false;
++        self.inviting_since = None;
++        self.inviting_recovery_stage = 0;
+     }
+ }
  
  impl<T: AirPlayReceiverSink> EventSleeper for CarPlayWirelessGadget<T> {
      async fn sleep(&mut self) -> Option<catplay_util::EventToken> {
@@ -1854,14 +2759,33 @@ index 7e3b26c..a37c80a 100644
      }
  }
  
-@@ -344,7 +363,16 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -267,7 +402,16 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                 server.shutdown().await;
+             }
+             self.bluetooth.take();
++            self.stop_bt_peer_pager();
+             self.last_mac.take();
++            self.bt_wireless_ready_seen.store(false, Ordering::Release);
++            self.server_started_at = None;
++            self.session_was_active = false;
++            self.had_completed_session = false;
++            self.deferred_for_bt_gate = false;
++            self.needs_advertisement_refresh = false;
++            self.inviting_since = None;
++            self.inviting_recovery_stage = 0;
+         }
+ 
+         self.burst_wakeups = match new {
+@@ -344,7 +488,18 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                      ..CarPlaySessionIdentity::default()
                  };
  
 -                let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
 +                let invite_kick_pending = self.invite_kick_pending.clone();
++                let bt_wireless_ready_seen = self.bt_wireless_ready_seen.clone();
 +                let wireless_wakeup = self.wireless_wakeup.clone();
 +                let on_ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
++                    bt_wireless_ready_seen.store(true, Ordering::Release);
 +                    invite_kick_pending.store(true, Ordering::Release);
 +                    wireless_wakeup.notify();
 +                });
@@ -1872,50 +2796,370 @@ index 7e3b26c..a37c80a 100644
                  let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
                  mgr.start()
                      .await
-@@ -466,9 +494,12 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
-                 if self.last_bt_peer_task.is_none() {
-                     let hci = hci.clone();
-                     let peer_mac = *peer_mac;
-+                    let connected_peers = self.bluetooth.as_ref().map(|bt| bt.connected_peers_handle());
-                     let task = spawn(async move {
-                         const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
--                        const INVITE_RETRY: Duration = Duration::from_millis(100);
-+                        // Avoid hammering BlueZ `ConnectProfile` every 100ms, which triggers
-+                        // `Operation already in progress` SDP collisions and delays inbound iAP2.
-+                        const INVITE_RETRY: Duration = Duration::from_millis(1800);
-                         // After the first minute, keep paging at a lower duty cycle so a phone that
-                         // arrives late (or turns Bluetooth on late) still gets reconnected. The task is
-                         // dropped, and the paging stops, once a session is received.
-@@ -479,6 +510,14 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
-                         let mut slow = false;
+@@ -447,6 +602,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                     .start_advertise()
+                     .map_err(|err| LocalError::Bonjour(err.into()))?;
+                 self.server.replace(server);
++                self.server_started_at = Some(Instant::now());
++                self.inviting_since = None;
++                self.inviting_recovery_stage = 0;
  
-                         loop {
-+                            if connected_peers
-+                                .as_ref()
-+                                .is_some_and(|peers| peers.lock().unwrap().contains(&peer_mac))
-+                            {
-+                                info!("iPhone peer {peer_mac} already connected over Bluetooth iAP2; stopping active paging");
-+                                return;
-+                            }
+                 if let Some(last_bt_peer) = self.last_bt_peer {
+                     return LocalState::StartingLastConnect {
+@@ -462,52 +620,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+                     false => LocalState::Inviting.into(),
+                 }
+             }
+-            LocalState::StartingLastConnect { hci, peer_mac, .. } => {
+-                if self.last_bt_peer_task.is_none() {
+-                    let hci = hci.clone();
+-                    let peer_mac = *peer_mac;
+-                    let task = spawn(async move {
+-                        const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
+-                        const INVITE_RETRY: Duration = Duration::from_millis(100);
+-                        // After the first minute, keep paging at a lower duty cycle so a phone that
+-                        // arrives late (or turns Bluetooth on late) still gets reconnected. The task is
+-                        // dropped, and the paging stops, once a session is received.
+-                        const INVITE_RETRY_SLOW: Duration = Duration::from_millis(10000);
+-
+-                        let invite_deadline = Instant::now() + INVITE_DEADLINE;
+-                        let mut last_err = None;
+-                        let mut slow = false;
+-
+-                        loop {
+-                            match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
+-                                Ok(_) => {
+-                                    info!("Successful reconnect to iPhone peer {peer_mac}");
+-                                    return;
+-                                }
+-                                Err(err) => {
+-                                    last_err.replace(err);
+-                                }
+-                            }
+-
+-                            let remaining = invite_deadline.saturating_duration_since(Instant::now());
+-                            if remaining.is_zero() {
+-                                if !slow {
+-                                    slow = true;
+-                                    if let Some(err) = last_err.as_ref() {
+-                                        warn!(
+-                                            "Failed to reconnect to iPhone peer {peer_mac} before invite deadline: {err:?}; retrying every {INVITE_RETRY_SLOW:?}"
+-                                        );
+-                                    }
+-                                }
+-                                sleep(INVITE_RETRY_SLOW).await;
+-                                continue;
+-                            }
+-
+-                            sleep(remaining.min(INVITE_RETRY)).await;
+-                        }
+-                    });
+-                    self.last_bt_peer_task.replace(task);
+-                }
++            LocalState::StartingLastConnect { peer_mac, .. } => {
++                // Allow a brief 1.5s head start for the iPhone to initiate Bluetooth reconnection
++                // before active BlueZ paging starts.
++                self.ensure_bt_peer_pager(*peer_mac, Duration::from_millis(1500));
+                 match self.invites_blocked {
+                     true => LocalState::Passive.into(),
+                     false => LocalState::Inviting.into(),
+@@ -515,53 +631,270 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+             }
+             LocalState::Inviting {} => {
+                 if self.find_active_session().is_some() {
++                    self.stop_bt_peer_pager();
++                    self.bt_wireless_ready_seen.store(true, Ordering::Release);
++                    self.session_was_active = true;
++                    self.had_completed_session = true;
++                    self.deferred_for_bt_gate = false;
++                    self.needs_advertisement_refresh = true;
++                    self.inviting_since = None;
++                    self.inviting_recovery_stage = 0;
+                     return LocalState::Receiving.into();
+                 }
+ 
++                if self.invites_blocked {
++                    if let Some(server) = self.server.as_mut() {
++                        server.stop_inviting();
++                    }
++                    self.inviting_since = None;
++                    self.inviting_recovery_stage = 0;
++                    return LocalState::Passive.into();
++                }
 +
-                             match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
-                                 Ok(_) => {
-                                     info!("Successful reconnect to iPhone peer {peer_mac}");
-@@ -522,7 +561,12 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
++                let since_server_start = self.server_started_at.map(|started| started.elapsed());
++                if should_defer_for_bt_handshake(
++                    self.last_bt_peer.is_some(),
++                    self.bt_wireless_ready_seen.load(Ordering::Acquire),
++                    self.had_completed_session,
++                    since_server_start,
++                ) {
++                    if !self.deferred_for_bt_gate {
++                        info!(
++                            "Holding wireless CarPlay TCP invites until Bluetooth iAP2 completes (or {:?} grace window elapses)",
++                            BT_HANDSHAKE_GRACE_WINDOW
++                        );
++                        self.deferred_for_bt_gate = true;
++                    }
++                    return LocalState::Inviting.into();
++                }
++
++                let gate_just_opened = std::mem::replace(&mut self.deferred_for_bt_gate, false);
++                if gate_just_opened && !self.bt_wireless_ready_seen.load(Ordering::Acquire) {
++                    info!("Bluetooth iAP2 grace window elapsed; starting wireless CarPlay invites");
++                }
++
++                let mut kick_requested = self.invite_kick_pending.swap(false, Ordering::AcqRel) || gate_just_opened;
++                let mut do_refresh = std::mem::replace(&mut self.needs_advertisement_refresh, false) || gate_just_opened;
++                let mut re_page_bt = false;
++                let mut nudge_wifi = false;
++
++                let inviting_elapsed = self.inviting_since.get_or_insert_with(Instant::now).elapsed();
++                if let Some((next_stage, action)) = next_inviting_recovery_action(inviting_elapsed, self.inviting_recovery_stage) {
++                    self.inviting_recovery_stage = next_stage;
++                    do_refresh = true;
++                    kick_requested = true;
++                    re_page_bt = true;
++                    nudge_wifi = action == InvitingRecoveryAction::NudgeWifiAndRefresh;
++                    info!("Wireless CarPlay still waiting on welcome screen after {inviting_elapsed:?}; running recovery stage {next_stage}");
++                }
++
++                if nudge_wifi {
++                    nudge_wifi_ap_clients(self.iface.clone());
++                }
++
++                if re_page_bt
++                    && let Some(peer_mac) = self.get_bt_last_connect().or(self.last_bt_peer)
++                {
++                    self.ensure_bt_peer_pager(peer_mac, Duration::ZERO);
++                }
++
+                 let Some(server) = self.server.as_mut() else {
                      return LocalError::UnexpectedState.into();
                  };
  
-+                let was_inviting = server.is_inviting();
-                 server.start_inviting();
-+                if self.invite_kick_pending.swap(false, Ordering::AcqRel) && was_inviting {
-+                    info!("Kicking wireless CarPlay mDNS + invite after Bluetooth/car readiness");
-+                    server.kick_inviting();
+-                server.start_inviting();
++                if do_refresh {
++                    if let Err(err) = server.refresh_advertisement().await {
++                        warn!("Failed to refresh AirPlay Bonjour advertisement: {err:?}");
++                    }
 +                }
  
-                 match self.invites_blocked {
-                     true => LocalState::Passive.into(),
+-                match self.invites_blocked {
+-                    true => LocalState::Passive.into(),
+-                    false => LocalState::Inviting.into(),
++                server.start_inviting();
++                if kick_requested || do_refresh {
++                    info!("Kicking wireless CarPlay mDNS + invite");
++                    server.kick_inviting();
+                 }
++
++                LocalState::Inviting.into()
+             }
+             LocalState::Receiving | LocalState::Passive => {
++                let active_now = self.find_active_session().is_some();
++
++                if active_now {
++                    self.stop_bt_peer_pager();
++                    self.bt_wireless_ready_seen.store(true, Ordering::Release);
++                    self.session_was_active = true;
++                    self.had_completed_session = true;
++                    self.deferred_for_bt_gate = false;
++                    self.needs_advertisement_refresh = true;
++                    self.inviting_since = None;
++                    self.inviting_recovery_stage = 0;
++                } else if self.session_was_active {
++                    self.session_was_active = false;
++                    self.needs_advertisement_refresh = true;
++                    self.inviting_since = None;
++                    self.inviting_recovery_stage = 0;
++                    if let Some(peer_mac) = self.get_bt_last_connect().or(self.last_bt_peer) {
++                        info!("Session ended, reconnecting to iPhone peer {peer_mac}");
++                        self.ensure_bt_peer_pager(peer_mac, Duration::from_millis(400));
++                    }
++                }
++
+                 let Some(server) = self.server.as_mut() else {
+                     return LocalError::UnexpectedState.into();
+                 };
+ 
+-                if _status == &LocalState::Receiving {
+-                    self.last_bt_peer_task.take(); // Stop last connect task now
++                server.stop_inviting();
++
++                match active_now {
++                    false if self.invites_blocked => LocalState::Passive.into(),
++                    false => LocalState::Inviting.into(),
++                    true => LocalState::Receiving.into(),
+                 }
++            }
++        }
++    }
++}
+ 
+-                server.stop_inviting();
++const BT_HANDSHAKE_GRACE_WINDOW: Duration = Duration::from_secs(12);
++const INVITING_RECOVERY_STAGE1_DELAY: Duration = Duration::from_secs(5);
++const INVITING_RECOVERY_STAGE2_DELAY: Duration = Duration::from_secs(14);
++const INVITING_RECOVERY_STAGE3_DELAY: Duration = Duration::from_secs(26);
+ 
+-                // The session just ended (e.g. the phone's Wi-Fi went away). The phone dropped its Bluetooth
+-                // link when the session started, so nothing brings it back unless we page it again.
+-                if _status == &LocalState::Receiving
+-                    && self.find_active_session().is_none()
+-                    && let Some(mac) = self.last_mac
+-                    && let Some(peer_mac) = self.get_bt_last_connect().or(self.last_bt_peer)
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum InvitingRecoveryAction {
++    RefreshAndPageBluetooth,
++    NudgeWifiAndRefresh,
++}
++
++fn should_defer_for_bt_handshake(
++    has_known_bt_peer: bool,
++    bt_wireless_ready_seen: bool,
++    had_completed_session: bool,
++    since_server_start: Option<Duration>,
++) -> bool {
++    has_known_bt_peer
++        && !bt_wireless_ready_seen
++        && !had_completed_session
++        && since_server_start.map_or(false, |elapsed| elapsed < BT_HANDSHAKE_GRACE_WINDOW)
++}
++
++fn next_inviting_recovery_action(elapsed: Duration, current_stage: u8) -> Option<(u8, InvitingRecoveryAction)> {
++    if current_stage < 1 && elapsed >= INVITING_RECOVERY_STAGE1_DELAY {
++        Some((1, InvitingRecoveryAction::RefreshAndPageBluetooth))
++    } else if current_stage < 2 && elapsed >= INVITING_RECOVERY_STAGE2_DELAY {
++        Some((2, InvitingRecoveryAction::NudgeWifiAndRefresh))
++    } else if current_stage < 3 && elapsed >= INVITING_RECOVERY_STAGE3_DELAY {
++        Some((3, InvitingRecoveryAction::RefreshAndPageBluetooth))
++    } else {
++        None
++    }
++}
++
++fn nudge_wifi_ap_clients(iface: String) {
++    std::thread::spawn(move || {
++        if let Ok(output) = ProcessCommand::new("hostapd_cli")
++            .args(["-i", &iface, "list_sta"])
++            .output()
++            && output.status.success()
++        {
++            let stdout = String::from_utf8_lossy(&output.stdout);
++            let mut nudged = false;
++            for sta in stdout
++                .lines()
++                .map(str::trim)
++                .filter(|line| line.len() == 17 && line.bytes().filter(|&b| b == b':').count() == 5)
++            {
++                if ProcessCommand::new("hostapd_cli")
++                    .args(["-i", &iface, "disassociate", sta])
++                    .status()
++                    .is_ok_and(|s| s.success())
+                 {
+-                    info!("Session ended, reconnecting to iPhone peer {peer_mac}");
+-                    return LocalState::StartingLastConnect {
+-                        hci: self.hci.clone(),
+-                        mac,
+-                        peer_mac,
+-                    }
+-                    .into();
++                    info!("Disassociated stuck Wi-Fi station {sta} on {iface} via hostapd_cli");
++                    nudged = true;
+                 }
++            }
++            if nudged {
++                return;
++            }
++        }
+ 
+-                match self.find_active_session() {
+-                    None if self.invites_blocked => LocalState::Passive.into(),
+-                    None => LocalState::Inviting.into(),
+-                    Some(_) => LocalState::Receiving.into(),
++        if let Ok(output) = ProcessCommand::new("iw")
++            .args(["dev", &iface, "station", "dump"])
++            .output()
++            && output.status.success()
++        {
++            let stdout = String::from_utf8_lossy(&output.stdout);
++            for sta in stdout
++                .lines()
++                .filter_map(|line| line.strip_prefix("Station "))
++                .filter_map(|rest| rest.split_whitespace().next())
++            {
++                if ProcessCommand::new("iw")
++                    .args(["dev", &iface, "station", "del", sta])
++                    .status()
++                    .is_ok_and(|s| s.success())
++                {
++                    info!("Deleted stuck Wi-Fi station {sta} on {iface} via iw");
+                 }
+             }
+         }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cold_start_defers_tcp_invites_until_bluetooth_or_grace_timeout() {
++        assert!(should_defer_for_bt_handshake(
++            true,
++            false,
++            false,
++            Some(Duration::from_secs(3))
++        ));
++        assert!(!should_defer_for_bt_handshake(
++            true,
++            true,
++            false,
++            Some(Duration::from_secs(3))
++        ));
++        assert!(!should_defer_for_bt_handshake(
++            true,
++            false,
++            true,
++            Some(Duration::from_secs(3))
++        ));
++        assert!(!should_defer_for_bt_handshake(
++            false,
++            false,
++            false,
++            Some(Duration::from_secs(3))
++        ));
++        assert!(!should_defer_for_bt_handshake(
++            true,
++            false,
++            false,
++            Some(Duration::from_secs(12))
++        ));
++    }
++
++    #[test]
++    fn inviting_watchdog_advances_through_bounded_stages() {
++        assert_eq!(next_inviting_recovery_action(Duration::from_secs(4), 0), None);
++        assert_eq!(
++            next_inviting_recovery_action(Duration::from_secs(5), 0),
++            Some((1, InvitingRecoveryAction::RefreshAndPageBluetooth))
++        );
++        assert_eq!(next_inviting_recovery_action(Duration::from_secs(13), 1), None);
++        assert_eq!(
++            next_inviting_recovery_action(Duration::from_secs(14), 1),
++            Some((2, InvitingRecoveryAction::NudgeWifiAndRefresh))
++        );
++        assert_eq!(
++            next_inviting_recovery_action(Duration::from_secs(26), 2),
++            Some((3, InvitingRecoveryAction::RefreshAndPageBluetooth))
++        );
++        assert_eq!(next_inviting_recovery_action(Duration::from_secs(60), 3), None);
+     }
+ }
 diff --git a/catplay_carplay_tx_gadget/src/client.rs b/catplay_carplay_tx_gadget/src/client.rs
-index 9316a03..a038b59 100644
+index 9316a03..d9442ad 100644
 --- a/catplay_carplay_tx_gadget/src/client.rs
 +++ b/catplay_carplay_tx_gadget/src/client.rs
 @@ -1,6 +1,6 @@
@@ -2036,7 +3280,7 @@ index 9316a03..a038b59 100644
      fn connect_bonjour(&mut self, invite: &BonjourEntry<AirPlayBonjourEntry>) -> ClientResult<()> {
          // The USB NCM link to the car only has an IPv6 link-local address on our side. Some head
          // units (seen on GWM/Harman "GWMV2HH") list an IPv4 address first in their Bonjour entry,
-@@ -87,12 +147,16 @@ impl CarPlayUsbClientGadget {
+@@ -87,12 +147,21 @@ impl CarPlayUsbClientGadget {
              .or_else(|| addrs.first())
              .ok_or(CarPlayUsbClientGadgetError::UnexpectedState)?;
  
@@ -2047,13 +3291,19 @@ index 9316a03..a038b59 100644
              homekit: self.homekit.clone(),
              peer_ip,
              // Features that can be proxied to an iPhone (only enabled towards the iPhone if also enabled by the car).
-             controller_features: vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas],
+-            controller_features: vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas],
++            controller_features: vec![
++                ControllerFeature::AltScreen,
++                ControllerFeature::ViewAreas,
++                ControllerFeature::CornerMasks,
++                ControllerFeature::FocusTransfer,
++            ],
              remote_homekit_id: invite.data.pi,
 +            remote_features: invite.data.features,
          };
  
          self.pending_connect
-@@ -154,28 +218,50 @@ impl CarPlayUsbClientGadget {
+@@ -154,28 +223,50 @@ impl CarPlayUsbClientGadget {
      }
  
      pub fn force_unlock(&mut self) {
@@ -2114,7 +3364,7 @@ index 9316a03..a038b59 100644
              }
          }))
      }
-@@ -187,8 +273,7 @@ impl AsyncShutdown for CarPlayUsbClientGadget {
+@@ -187,8 +278,7 @@ impl AsyncShutdown for CarPlayUsbClientGadget {
              ctrl_server.shutdown().await;
          }
  
@@ -2124,7 +3374,7 @@ index 9316a03..a038b59 100644
          self.g.shutdown().await;
      }
  }
-@@ -198,6 +283,7 @@ impl EventSleeper for CarPlayUsbClientGadget {
+@@ -198,6 +288,7 @@ impl EventSleeper for CarPlayUsbClientGadget {
          event_select!(
              self.ctrl_server,
              self.pending_connect,
@@ -2132,7 +3382,7 @@ index 9316a03..a038b59 100644
              sleeper(self.g.sleep()),
              deadline_after(Duration::from_millis(100))
          )
-@@ -219,7 +305,8 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -219,7 +310,8 @@ impl Reconcilable for CarPlayUsbClientGadget {
                  ctrl_server.shutdown().await;
              }
  
@@ -2142,7 +3392,7 @@ index 9316a03..a038b59 100644
              self.last_announce = None;
              self.last_session_id = None;
          }
-@@ -248,9 +335,6 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -248,9 +340,6 @@ impl Reconcilable for CarPlayUsbClientGadget {
          };
  
          // Invite turned into connection attempt and that connection attempt turned into failure.
@@ -2152,7 +3402,7 @@ index 9316a03..a038b59 100644
          if let Some(connect) = self.pending_connect.as_mut()
              && let Some(result) = connect.take()
          {
-@@ -261,6 +345,19 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -261,6 +350,19 @@ impl Reconcilable for CarPlayUsbClientGadget {
                      self.pending_transmitter.replace(transmitter);
                  }
                  Err(err) => {
@@ -2172,7 +3422,7 @@ index 9316a03..a038b59 100644
                      self.pending_error.replace(err);
                  }
              };
-@@ -270,14 +367,6 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -270,14 +372,6 @@ impl Reconcilable for CarPlayUsbClientGadget {
              return Err(err)?;
          }
  
@@ -2187,7 +3437,7 @@ index 9316a03..a038b59 100644
          let CarPlayPhoneGadgetStatus::CarPlaySession {
              iface,
              session_id,
-@@ -286,6 +375,8 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -286,6 +380,8 @@ impl Reconcilable for CarPlayUsbClientGadget {
          } = g_status
          else {
              // CarPlay gadget inactive
@@ -2196,7 +3446,7 @@ index 9316a03..a038b59 100644
              if let Some(mut ctrl_server) = self.ctrl_server.take() {
                  debug!("Shutting down old CarPlayCtrlServer");
                  ctrl_server.shutdown().await;
-@@ -294,6 +385,13 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -294,6 +390,13 @@ impl Reconcilable for CarPlayUsbClientGadget {
              return Ok(CarPlayUsbClientGadgetStatus::WaitingForUsbAccessory);
          };
  
@@ -2210,7 +3460,7 @@ index 9316a03..a038b59 100644
          if self.last_session_id.as_ref() != Some(&session_id) {
              debug!("Cleaning up old session");
              if let Some(mut ctrl_server) = self.ctrl_server.take() {
-@@ -301,6 +399,51 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -301,6 +404,51 @@ impl Reconcilable for CarPlayUsbClientGadget {
              }
  
              self.last_session_id.replace(session_id);
@@ -2262,7 +3512,7 @@ index 9316a03..a038b59 100644
          }
  
          if self.ctrl_server.is_none() {
-@@ -316,18 +459,43 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -316,18 +464,43 @@ impl Reconcilable for CarPlayUsbClientGadget {
          if let Some(ctrl_server) = self.ctrl_server.as_mut()
              && let Some(invite) = ctrl_server.pop_invite()
          {
@@ -2313,7 +3563,7 @@ index 9316a03..a038b59 100644
                  }
              }
          }
-@@ -349,11 +517,93 @@ impl Reconcilable for CarPlayUsbClientGadget {
+@@ -349,11 +522,93 @@ impl Reconcilable for CarPlayUsbClientGadget {
              return Ok(CarPlayUsbClientGadgetStatus::Connecting);
          }
  
@@ -2425,6 +3675,215 @@ index b833a68..539a216 100644
      pub fn watch<E: BonjourEntryType>(&self) -> BonjourLiveCache<E> {
          let (handler, rx) = BonjourHandlerWatch::<E>::new();
          let handler = Arc::new(handler);
+diff --git a/core/catplay_bonjour/src/raw/mdns_backend.rs b/core/catplay_bonjour/src/raw/mdns_backend.rs
+index f67b175..2f84a7d 100644
+--- a/core/catplay_bonjour/src/raw/mdns_backend.rs
++++ b/core/catplay_bonjour/src/raw/mdns_backend.rs
+@@ -264,7 +264,7 @@ impl RawMdnsBackend {
+     }
+ 
+     pub fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
+-        let mut removed = false;
++        let mut removed_meta = None;
+         {
+             let mut guard = self.inner.state.registered.lock().unwrap();
+             if let Some(reg) = guard.get(&meta.fullname)
+@@ -272,11 +272,32 @@ impl RawMdnsBackend {
+             {
+                 let reg = guard.remove(&meta.fullname).unwrap();
+                 reg.canceled.store(true, Ordering::Relaxed);
+-                removed = true;
++                removed_meta = Some(reg.meta);
+             }
+         }
+ 
+-        if removed {
++        if let Some(removed_meta) = removed_meta {
++            let goodbye = MdnsCoder::build_goodbye_packet(
++                &removed_meta.service_type,
++                &removed_meta.instance_name,
++                &removed_meta.hostname,
++                removed_meta.port,
++                &removed_meta.txt,
++            );
++            let _ = self.inner.state.announcer.send_mdns(&goodbye);
++
++            if let Ok(handle) = tokio::runtime::Handle::try_current() {
++                let state = self.inner.state.clone();
++                let fullname = removed_meta.fullname.clone();
++                handle.spawn(async move {
++                    sleep(Duration::from_millis(80)).await;
++                    let re_registered = state.registered.lock().unwrap().contains_key(&fullname);
++                    if !re_registered {
++                        let _ = state.announcer.send_mdns(&goodbye);
++                    }
++                });
++            }
++
+             let _ = self.inner.state.event_tx.send(RawMdnsEvent::Removed {
+                 service_type: meta.service_type.clone(),
+                 fullname: meta.fullname.clone(),
+@@ -549,6 +570,7 @@ impl RawMdnsBackend {
+         let mut srv: HashMap<String, (String, u16, u32)> = HashMap::new();
+         let mut txt: HashMap<String, (HashMap<String, String>, u32)> = HashMap::new();
+         let mut host_ips: HashMap<String, (Vec<IpAddr>, u32)> = HashMap::new();
++        let mut removed_services: HashSet<String> = HashSet::new();
+ 
+         for rr in records {
+             match &rr.data {
+@@ -556,6 +578,7 @@ impl RawMdnsBackend {
+                     if let Some((_, service_type)) = split_instance_and_service_type(target) {
+                         if rr.ttl == 0 {
+                             debug!("mDNS goodbye (PTR TTL=0): removing service_type={service_type}, fullname={target}");
++                            removed_services.insert(target.clone());
+                             let _ = state.event_tx.send(RawMdnsEvent::Removed {
+                                 service_type,
+                                 fullname: target.clone(),
+@@ -567,24 +590,46 @@ impl RawMdnsBackend {
+                     }
+                 }
+                 DnsRData::Srv { target, port } => {
+-                    srv.insert(rr.name.clone(), (target.clone(), *port, rr.ttl));
++                    if rr.ttl == 0 {
++                        if let Some((_, service_type)) = split_instance_and_service_type(&rr.name)
++                            && removed_services.insert(rr.name.clone())
++                        {
++                            debug!(
++                                "mDNS goodbye (SRV TTL=0): removing service_type={service_type}, fullname={}",
++                                rr.name
++                            );
++                            let _ = state.event_tx.send(RawMdnsEvent::Removed {
++                                service_type,
++                                fullname: rr.name.clone(),
++                            });
++                            state.observed.lock().unwrap().remove(&rr.name);
++                        }
++                    } else {
++                        srv.insert(rr.name.clone(), (target.clone(), *port, rr.ttl));
++                    }
+                 }
+                 DnsRData::Txt(map) => {
+-                    txt.insert(rr.name.clone(), (map.clone(), rr.ttl));
++                    if rr.ttl > 0 {
++                        txt.insert(rr.name.clone(), (map.clone(), rr.ttl));
++                    }
+                 }
+                 DnsRData::A(ip) => {
+-                    let entry = host_ips
+-                        .entry(dns_name_key(&rr.name))
+-                        .or_insert_with(|| (Vec::new(), rr.ttl));
+-                    entry.0.push(IpAddr::V4(*ip));
+-                    entry.1 = entry.1.min(rr.ttl);
++                    if rr.ttl > 0 {
++                        let entry = host_ips
++                            .entry(dns_name_key(&rr.name))
++                            .or_insert_with(|| (Vec::new(), rr.ttl));
++                        entry.0.push(IpAddr::V4(*ip));
++                        entry.1 = entry.1.min(rr.ttl);
++                    }
+                 }
+                 DnsRData::Aaaa(ip) => {
+-                    let entry = host_ips
+-                        .entry(dns_name_key(&rr.name))
+-                        .or_insert_with(|| (Vec::new(), rr.ttl));
+-                    entry.0.push(IpAddr::V6(*ip));
+-                    entry.1 = entry.1.min(rr.ttl);
++                    if rr.ttl > 0 {
++                        let entry = host_ips
++                            .entry(dns_name_key(&rr.name))
++                            .or_insert_with(|| (Vec::new(), rr.ttl));
++                        entry.0.push(IpAddr::V6(*ip));
++                        entry.1 = entry.1.min(rr.ttl);
++                    }
+                 }
+                 DnsRData::Unknown => {}
+             }
+@@ -602,6 +647,7 @@ impl RawMdnsBackend {
+                     .then(|| fullname.clone())
+             }));
+         }
++        touched.retain(|fullname| !removed_services.contains(fullname));
+ 
+         let now = Instant::now();
+         for fullname in touched {
+@@ -958,3 +1004,37 @@ fn split_instance_and_service_type(fullname: &str) -> Option<(String, String)> {
+     let service_type = format!("{}.", labels[idx..].join("."));
+     Some((instance, service_type))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn goodbye_packet_emits_zero_ttl_service_records_only() {
++        let mut txt = HashMap::new();
++        txt.insert("deviceid".to_string(), "DC:4E:F4:66:D4:DF".to_string());
++        txt.insert("features".to_string(), "0x4A7FDFD5,0xBC157FDE".to_string());
++
++        let pkt = MdnsCoder::build_goodbye_packet("_airplay._tcp.local.", "carplay", "carplay.local.", 5000, &txt);
++        let parsed = ParsedDnsMessage::parse(&pkt).expect("valid mDNS goodbye packet");
++        assert!(parsed.is_response);
++        assert_eq!(parsed.records.len(), 3);
++        assert!(parsed.records.iter().all(|rr| rr.ttl == 0));
++
++        assert!(parsed.records.iter().any(|rr| matches!(
++            &rr.data,
++            DnsRData::Ptr(target) if rr.name == "_airplay._tcp.local." && target == "carplay._airplay._tcp.local."
++        )));
++        assert!(parsed.records.iter().any(|rr| matches!(
++            &rr.data,
++            DnsRData::Srv { target, port }
++                if rr.name == "carplay._airplay._tcp.local." && target == "carplay.local." && *port == 5000
++        )));
++        assert!(parsed.records.iter().any(|rr| matches!(
++            &rr.data,
++            DnsRData::Txt(map)
++                if rr.name == "carplay._airplay._tcp.local." && map.get("deviceid").map(String::as_str) == Some("DC:4E:F4:66:D4:DF")
++        )));
++        assert!(!parsed.records.iter().any(|rr| matches!(rr.data, DnsRData::A(_) | DnsRData::Aaaa(_))));
++    }
++}
+diff --git a/core/catplay_bonjour/src/raw/mdns_coder.rs b/core/catplay_bonjour/src/raw/mdns_coder.rs
+index ad80980..5b0c7e9 100644
+--- a/core/catplay_bonjour/src/raw/mdns_coder.rs
++++ b/core/catplay_bonjour/src/raw/mdns_coder.rs
+@@ -267,4 +267,35 @@ impl MdnsCoder {
+         out.extend_from_slice(&b.build_data());
+         out
+     }
++
++    /// Builds an RFC 6762 §10.1 Goodbye packet (`TTL = 0`) for a single DNS-SD service instance.
++    ///
++    /// Only service-scoped records (`PTR`, `SRV`, `TXT`) are invalidated so shared host address
++    /// records (`A`/`AAAA`) on the same interface remain intact.
++    pub fn build_goodbye_packet(
++        service_type: &str,
++        instance_name: &str,
++        hostname: &str,
++        port: u16,
++        txt: &HashMap<String, String>,
++    ) -> Vec<u8> {
++        let fullname = format!("{instance_name}.{service_type}");
++
++        let mut b = MdnsBuilder::new(512);
++        b.rr_ptr(service_type, 0, &fullname, false);
++        b.rr_srv(&fullname, 0, port, hostname, true);
++
++        let mut txt_entries: Vec<Vec<u8>> = txt
++            .iter()
++            .map(|(k, v)| format!("{k}={v}").into_bytes())
++            .collect();
++        txt_entries.sort_unstable();
++        let txt_refs = txt_entries.iter().map(|e| e.as_slice()).collect::<Vec<_>>();
++        b.rr_txt(&fullname, 0, &txt_refs, true);
++
++        let mut out = Vec::new();
++        out.extend_from_slice(&b.build_header());
++        out.extend_from_slice(&b.build_data());
++        out
++    }
+ }
 diff --git a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs b/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
 index 62e7596..382a513 100644
 --- a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
