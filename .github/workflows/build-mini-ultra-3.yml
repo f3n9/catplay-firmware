@@ -65,6 +65,7 @@ jobs:
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test transmitter
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_usb_host --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_tx_gadget --lib
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --lib --no-default-features --features ui -- proxy_rpc::
           cargo check --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --no-default-features --features ui
           curl -fsSL https://mirrors.edge.kernel.org/yocto-sources/zlib-1.3.2.tar.gz | sha256sum | grep -q '^bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 '
           curl -fsSL https://ffmpeg.org/releases/ffmpeg-8.0.tar.gz | sha256sum | grep -q '^cce1136d38c389e6baaa452d6babc384cb2d3a9406ebe48c36a48f3ee115d8df '
