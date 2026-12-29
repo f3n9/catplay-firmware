@@ -1,20 +1,26 @@
-From 3ce443e3e6c2cea2d396be1d4114712ac9172edb Mon Sep 17 00:00:00 2001
+From e0b82a5a105db695cb006a637cbd2ef78d7621e4 Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
-Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, dynamic viewAreas, and
- wireless self-healing (V2.2)
+Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, dynamic viewAreas,
+ self-healing, and ARM926 perf (V2.3)
 
 - Negotiate MFi-SAP (/auth-setup, et=16) on demand for receivers without HK_PAIRING_AND_ENCRYPT
 - Match CarPlay invites by 48-bit MAC, preempt stale sessions, and self-heal USB D+ on timeouts
 - Forward updateViewArea/showUI/R3 UI commands, persist viewArea overrides across reconnects, and advertise modern iOS TX headers/features for Volvo Lyra dynamic split-screen layout
 - Emit RFC 6762 TTL=0 mDNS Goodbye packets, fix zero-TTL response re-insertion, gate cold-start TCP invites on Bluetooth iAP2 readiness, and add bounded 5s/14s/26s welcome-screen self-healing
+- Cap secondary AltScreen displays to 30fps while keeping primary infotainment screens at 60fps
+- Add 32-bit non-NEON ARM (ARMv5TE/ARM926EJ-S) barrel-shifted ChaCha20 assembly kernel
+- Skip speculative ChaCha20 keystream prefetch on single-core CPUs while retaining AF_ALG hardware AES-CTR prefetch
+- Compile data-plane hot-path crates with opt-level=3 and enforce Info log level when debug=false
 
 Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
 ---
+ Cargo.toml                                    |  27 +
  bluetooth/catplay_iap2_bt/src/lib.rs          |  27 +-
+ c2a/catplay_c2a/src/main_init.rs              |   3 +
  c2a/catplay_c2a/src/prod_gadget.rs            | 100 +++-
  .../src/proxy_rpc/alt_screen_manager.rs       |  71 +++
- c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  | 253 ++++++++-
+ c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  | 304 ++++++++++-
  .../src/proxy_rpc/overlay_manager.rs          |   6 +-
  c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    | 249 +++++++--
  c2a/catplay_c2a/src/proxy_rpc/tx_adapter.rs   |   4 +
@@ -31,6 +37,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  carplay/catplay_carplay/src/msg/enums.rs      |   2 +
  carplay/catplay_carplay/src/msg/info.rs       |   2 +
  .../src/rtsp_frame/http_header.rs             |   5 +-
+ .../src/screen/screen_frame_codec.rs          |  58 +-
  .../src/screen/tx/screen_tx_proxy.rs          |  90 ++++
  carplay/catplay_carplay/tests/transmitter.rs  |  96 ++++
  catplay_carplay_rx_gadget/src/iap2_session.rs |  39 +-
@@ -39,10 +46,50 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  core/catplay_bonjour/src/bonjour.rs           |   6 +
  core/catplay_bonjour/src/raw/mdns_backend.rs  | 110 +++-
  core/catplay_bonjour/src/raw/mdns_coder.rs    |  31 ++
+ core/catplay_hap/src/aes/ctr_kernel.rs        |  12 +
+ core/catplay_hap/src/aes/ctr_prefetch.rs      |  16 +
+ core/catplay_hap/src/chacha/asm/chacha/arm.rs | 175 ++++++
+ core/catplay_hap/src/chacha/asm/chacha/mod.rs |  14 +
  .../src/carplay_phone_gadget.rs               |  33 +-
  .../src/carplay_phone_gadget_tests.rs         |  52 ++
- 30 files changed, 2176 insertions(+), 356 deletions(-)
+ 37 files changed, 2530 insertions(+), 358 deletions(-)
+ create mode 100644 core/catplay_hap/src/chacha/asm/chacha/arm.rs
 
+diff --git a/Cargo.toml b/Cargo.toml
+index 1c163b7..a360264 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -100,3 +100,30 @@ opt-level = 3
+ 
+ [profile.release.package.catplay_audio]
+ opt-level = 3
++
++[profile.release.package.catplay_carplay]
++opt-level = 3
++
++[profile.release.package.catplay_c2a]
++opt-level = 3
++
++[profile.release.package.catplay_tokio]
++opt-level = 3
++
++[profile.release.package.catplay_udp]
++opt-level = 3
++
++[profile.release.package.catplay_ring]
++opt-level = 3
++
++[profile.release.package.catplay_iap2_usb]
++opt-level = 3
++
++[profile.release.package.catplay_iap2_usb_host]
++opt-level = 3
++
++[profile.release.package.catplay_iap2_link]
++opt-level = 3
++
++[profile.release.package.bytes]
++opt-level = 3
 diff --git a/bluetooth/catplay_iap2_bt/src/lib.rs b/bluetooth/catplay_iap2_bt/src/lib.rs
 index 92ce70f..791f1bf 100644
 --- a/bluetooth/catplay_iap2_bt/src/lib.rs
@@ -121,6 +168,20 @@ index 92ce70f..791f1bf 100644
                              let task = AsyncClient::new(server, CsmRemote::bluetooth(conn.peer, conn.local), session);
                              let mut t = AsyncClientStream::new(task.0, task.1, socket);
  
+diff --git a/c2a/catplay_c2a/src/main_init.rs b/c2a/catplay_c2a/src/main_init.rs
+index aadc984..4b97efe 100644
+--- a/c2a/catplay_c2a/src/main_init.rs
++++ b/c2a/catplay_c2a/src/main_init.rs
+@@ -35,6 +35,9 @@ async fn wait_forever() -> Result<(), Box<dyn Error>> {
+ impl Main {
+     pub async fn start() -> Result<Main, Box<dyn Error>> {
+         let config = parse_config("./c2a.toml".into()).or(parse_config("/etc/catplay/catplay.conf".into()))?;
++        if !config.debug && std::env::var_os("RUST_LOG").is_none() {
++            log::set_max_level(log::LevelFilter::Info);
++        }
+ 
+         // if let Err(_err) = GadgetHelper::cleanup_once() {
+         //     error!("Failed to clean up gadgets, continuing anyway");
 diff --git a/c2a/catplay_c2a/src/prod_gadget.rs b/c2a/catplay_c2a/src/prod_gadget.rs
 index bdd3853..91770da 100644
 --- a/c2a/catplay_c2a/src/prod_gadget.rs
@@ -397,7 +458,7 @@ index e5582f2..224b55c 100644
 +    }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
-index 491c35d..e6dadfc 100644
+index 491c35d..cd04ddc 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 @@ -5,7 +5,7 @@ use catplay_carplay::{
@@ -405,7 +466,7 @@ index 491c35d..e6dadfc 100644
      events::CommandPending,
      modes::{ChangeModesResponse, ResourceTransferPriority},
 -    msg::{Command, CommandType, ControllerFeature, Display, HidDevice, InfoMessageResponse},
-+    msg::{Command, CommandType, ControllerFeature, Display, ExtendedFeature, HidDevice, InfoMessageResponse},
++    msg::{Command, CommandType, ControllerFeature, Display, ExtendedFeature, HidDevice, InfoMessageResponse, StreamType},
      rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
      screen::tx::ScreenTransmitProxy,
      video::Pts,
@@ -450,7 +511,7 @@ index 491c35d..e6dadfc 100644
              | CommandType::HidSendReport => {
                  warn!("Recovering inflight {} by returning 200 OK", cmd.command().get_type());
                  cmd.respond_ok();
-@@ -487,13 +498,24 @@ impl CarManager {
+@@ -487,13 +498,29 @@ impl CarManager {
              filter_audio_sample_rates(&mut info.audio_formats, &other.audio_formats);
              let info_clone = info.clone();
  
@@ -460,6 +521,11 @@ index 491c35d..e6dadfc 100644
                  // Without altScreen only the main display can be driven. Advertising additional displays (e.g. an instrument cluster)
                  // anyway makes the iPhone tear down the session right after RECORD.
                  restrict_to_main_display(&mut other);
++            } else {
++                // Instrument-cluster secondary streams (AltScreen) show static/slow map tiles;
++                // capping them to 30fps halves secondary ChaCha20/AES/TCP packet rate while
++                // preserving full 60fps fluidity on the main infotainment touch screen.
++                cap_alt_screen_fps(&mut other.displays, DEFAULT_ALT_SCREEN_MAX_FPS);
              }
 +            apply_view_area_overrides(&mut other.displays, &self.view_area_overrides);
 +            let extended_features =
@@ -476,7 +542,7 @@ index 491c35d..e6dadfc 100644
                  hid_devices: other.hid_devices,
                  hid_languages: other.hid_languages,
                  right_hand_drive: other.right_hand_drive,
-@@ -528,7 +550,16 @@ impl CarManager {
+@@ -528,7 +555,16 @@ impl CarManager {
          let car = self.car_state.clone();
  
          let proxy = match command.get_type() {
@@ -494,7 +560,7 @@ index 491c35d..e6dadfc 100644
              CommandType::DisableBluetooth => {
                  let command = command.clone();
                  let task = spawn(async move {
-@@ -619,34 +650,36 @@ impl CarManager {
+@@ -619,34 +655,36 @@ impl CarManager {
              self.night_mode = mode.night_mode;
          }
  
@@ -539,11 +605,11 @@ index 491c35d..e6dadfc 100644
 +                    self.overlay.force_keyframe();
 +                    self.alt_screen.force_keyframe(Some(&phone), true);
 +                }
-             }
++            }
 +            Command::RequestUI(_) => {
 +                self.overlay.force_keyframe();
 +                self.alt_screen.force_keyframe(Some(&phone), true);
-+            }
+             }
 +            _ => {}
          }
  
@@ -552,7 +618,7 @@ index 491c35d..e6dadfc 100644
  
          match proxy {
              ProxyType::None => {
-@@ -692,6 +725,7 @@ impl CarManager {
+@@ -692,6 +730,7 @@ impl CarManager {
              }
              Command::ForceKeyFrame(_) => {
                  self.overlay.force_keyframe();
@@ -560,7 +626,7 @@ index 491c35d..e6dadfc 100644
                  cmd.respond_ok();
              }
              Command::HidSendReport(_) => {
-@@ -703,10 +737,21 @@ impl CarManager {
+@@ -703,10 +742,21 @@ impl CarManager {
                  self.night_mode = v.night_mode;
                  cmd.respond_ok();
              }
@@ -582,7 +648,7 @@ index 491c35d..e6dadfc 100644
  
                  sleep(Duration::from_millis(100)).await;
                  cmd.respond_ok();
-@@ -716,11 +761,84 @@ impl CarManager {
+@@ -716,11 +766,84 @@ impl CarManager {
      }
  }
  
@@ -668,7 +734,34 @@ index 491c35d..e6dadfc 100644
  
      PROXIED_FEATURES
          .into_iter()
-@@ -850,4 +968,87 @@ mod tests {
+@@ -733,6 +856,26 @@ fn restrict_to_main_display(info: &mut InfoMessageResponse) {
+     info.displays.truncate(1);
+ }
+ 
++const DEFAULT_ALT_SCREEN_MAX_FPS: u32 = 30;
++
++fn is_alt_screen_display(index: usize, display: &Display) -> bool {
++    match display.stream_type {
++        Some(StreamType::AltScreen) => true,
++        Some(_) => false,
++        None => index > 0,
++    }
++}
++
++/// Caps secondary (`AltScreen`) displays to `max_fps` without raising lower car-reported limits
++/// or touching the primary infotainment display.
++fn cap_alt_screen_fps(displays: &mut [Display], max_fps: u32) {
++    for (index, display) in displays.iter_mut().enumerate() {
++        if is_alt_screen_display(index, display) {
++            display.max_fps = Some(display.max_fps.map_or(max_fps, |fps| fps.min(max_fps)));
++        }
++    }
++}
++
+ impl Drop for CarManager {
+     fn drop(&mut self) {
+         // TODO ensure closed in all cases
+@@ -850,4 +993,113 @@ mod tests {
      fn negotiation_enables_nothing_without_car_features() {
          assert!(negotiate_proxied_features(&IPHONE_OFFERED, &[]).is_empty());
      }
@@ -754,6 +847,32 @@ index 491c35d..e6dadfc 100644
 +                ExtendedFeature::HighAccuracyTimeStamps,
 +            ]
 +        );
++    }
++
++    #[test]
++    fn cap_alt_screen_fps_limits_secondary_displays_while_preserving_main_and_lower_caps() {
++        let mut main = display(MAIN_UUID);
++        main.max_fps = Some(60);
++        main.stream_type = Some(StreamType::Screen);
++
++        let mut cluster_60 = display(CLUSTER_UUID);
++        cluster_60.max_fps = Some(60);
++        cluster_60.stream_type = Some(StreamType::AltScreen);
++
++        let mut cluster_unset = display("b7e6c5a0-3333-4000-8000-000000000003");
++        cluster_unset.max_fps = None;
++
++        let mut cluster_24 = display("b7e6c5a0-4444-4000-8000-000000000004");
++        cluster_24.max_fps = Some(24);
++        cluster_24.stream_type = Some(StreamType::AltScreen);
++
++        let mut displays = vec![main, cluster_60, cluster_unset, cluster_24];
++        cap_alt_screen_fps(&mut displays, DEFAULT_ALT_SCREEN_MAX_FPS);
++
++        assert_eq!(displays[0].max_fps, Some(60));
++        assert_eq!(displays[1].max_fps, Some(30));
++        assert_eq!(displays[2].max_fps, Some(30));
++        assert_eq!(displays[3].max_fps, Some(24));
 +    }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
@@ -2173,6 +2292,87 @@ index 8ea238c..f441783 100644
  
              v => Ok(Self::Other(v.to_string().into())),
              // _ => Err(()),
+diff --git a/carplay/catplay_carplay/src/screen/screen_frame_codec.rs b/carplay/catplay_carplay/src/screen/screen_frame_codec.rs
+index f045380..79620b9 100644
+--- a/carplay/catplay_carplay/src/screen/screen_frame_codec.rs
++++ b/carplay/catplay_carplay/src/screen/screen_frame_codec.rs
+@@ -124,15 +124,41 @@ bitflags! {
+ 
+ impl ScreenFrameCodecFlags {
+     pub fn crate_defaults() -> Self {
++        static PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++        let parallel_cores = *PARALLELISM.get_or_init(|| {
++            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
++        });
++        Self::crate_defaults_for(
++            parallel_cores,
++            catplay_hap::aes::Aes128CtrBackend::has_hardware_offload(),
++        )
++    }
++
++    /// Computes default codec flags for a target with `parallel_cores` logical CPUs
++    /// and optional kernel hardware AES-CTR offload (`AF_ALG`).
++    ///
++    /// On single-core CPUs (`parallel_cores <= 1`), speculative per-frame ChaCha20
++    /// prefetch (`PreferPrefetchChacha`) wastes CPU cycles whenever the EWMA/peak
++    /// predictor overshoots a P-frame, evicts small L1 D-caches via two-pass DRAM
++    /// buffering, and incurs `futex` context-switch overhead; synchronous in-place
++    /// ChaCha20 avoids all three. AES-CTR prefetch (`PreferPrefetchAes`) is still
++    /// retained on single-core SoCs when backed by a hardware crypto engine (`AF_ALG`),
++    /// because the stream is continuous (zero discarded bytes) and offloaded via DMA.
++    pub(crate) fn crate_defaults_for(parallel_cores: usize, aes_hw_offload: bool) -> Self {
++        let multi_core = parallel_cores > 1;
+         let mut flags = ScreenFrameCodecFlags::empty();
+         flags.set(
+             ScreenFrameCodecFlags::PreferPolySkip,
+             cfg!(feature = "screen_skip_poly_best_effort"),
+         );
+-        flags.set(ScreenFrameCodecFlags::PreferPrefetchAes, cfg!(feature = "screen_prefetch_aes"));
++        flags.set(
++            ScreenFrameCodecFlags::PreferPrefetchAes,
++            cfg!(feature = "screen_prefetch_aes") && (multi_core || aes_hw_offload),
++        );
+         flags.set(
+             ScreenFrameCodecFlags::PreferPrefetchChacha,
+-            cfg!(feature = "screen_prefetch_chacha"),
++            cfg!(feature = "screen_prefetch_chacha")
++                && (multi_core || cfg!(feature = "screen_prefetch_chacha_burning")),
+         );
+         flags.set(
+             ScreenFrameCodecFlags::PreferPrefetchChachaBurning,
+@@ -1251,4 +1277,32 @@ mod tests {
+         assert_eq!(decoded_video.config.as_ref(), Some(&config));
+         assert_eq!(decoded_video.is_keyframe, Some(true));
+     }
++
++    #[test]
++    fn test_crate_defaults_for_single_and_multi_core() {
++        let single_soft = ScreenFrameCodecFlags::crate_defaults_for(1, false);
++        assert!(!single_soft.contains(ScreenFrameCodecFlags::PreferPrefetchAes));
++        if !cfg!(feature = "screen_prefetch_chacha_burning") {
++            assert!(!single_soft.contains(ScreenFrameCodecFlags::PreferPrefetchChacha));
++        }
++
++        let single_hw_aes = ScreenFrameCodecFlags::crate_defaults_for(1, true);
++        assert_eq!(
++            single_hw_aes.contains(ScreenFrameCodecFlags::PreferPrefetchAes),
++            cfg!(feature = "screen_prefetch_aes")
++        );
++        if !cfg!(feature = "screen_prefetch_chacha_burning") {
++            assert!(!single_hw_aes.contains(ScreenFrameCodecFlags::PreferPrefetchChacha));
++        }
++
++        let multi_core = ScreenFrameCodecFlags::crate_defaults_for(2, false);
++        assert_eq!(
++            multi_core.contains(ScreenFrameCodecFlags::PreferPrefetchAes),
++            cfg!(feature = "screen_prefetch_aes")
++        );
++        assert_eq!(
++            multi_core.contains(ScreenFrameCodecFlags::PreferPrefetchChacha),
++            cfg!(feature = "screen_prefetch_chacha")
++        );
++    }
+ }
 diff --git a/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs b/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs
 index 46cceb9..1a6d9a5 100644
 --- a/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs
@@ -3884,6 +4084,280 @@ index ad80980..5b0c7e9 100644
 +        out
 +    }
  }
+diff --git a/core/catplay_hap/src/aes/ctr_kernel.rs b/core/catplay_hap/src/aes/ctr_kernel.rs
+index 44735e3..7b758c3 100644
+--- a/core/catplay_hap/src/aes/ctr_kernel.rs
++++ b/core/catplay_hap/src/aes/ctr_kernel.rs
+@@ -480,6 +480,15 @@ impl Aes128CtrKernelStream {
+ pub(crate) fn device_tree_allows_af_alg() -> bool {
+     #[cfg(feature = "std")]
+     {
++        use core::sync::atomic::AtomicU8;
++
++        static CACHED: AtomicU8 = AtomicU8::new(0);
++        match CACHED.load(Ordering::Relaxed) {
++            1 => return false,
++            2 => return true,
++            _ => {}
++        }
++
+         const ALLOWED: &[&[u8]] = &[
+             b"allwinner,v851s",
+             b"allwinner,v821b",
+@@ -500,10 +509,13 @@ pub(crate) fn device_tree_allows_af_alg() -> bool {
+                         .split(|byte| *byte == 0)
+                         .any(|item| ALLOWED.contains(&item))
+                 {
++                    CACHED.store(2, Ordering::Relaxed);
+                     return true;
+                 }
+             }
+         }
++
++        CACHED.store(1, Ordering::Relaxed);
+     }
+ 
+     false
+diff --git a/core/catplay_hap/src/aes/ctr_prefetch.rs b/core/catplay_hap/src/aes/ctr_prefetch.rs
+index e5a6e78..adeaa06 100644
+--- a/core/catplay_hap/src/aes/ctr_prefetch.rs
++++ b/core/catplay_hap/src/aes/ctr_prefetch.rs
+@@ -43,6 +43,22 @@ pub enum Aes128CtrBackend {
+     Soft(Aes128CtrSoft),
+ }
+ 
++impl Aes128CtrBackend {
++    /// Returns true when AES-CTR keystream generation is offloaded to a kernel
++    /// hardware crypto engine (`AF_ALG`), making background prefetch beneficial
++    /// even on single-core SoCs.
++    pub fn has_hardware_offload() -> bool {
++        #[cfg(feature = "prefers_af_alg")]
++        {
++            return super::ctr_kernel::device_tree_allows_af_alg();
++        }
++        #[cfg(not(feature = "prefers_af_alg"))]
++        {
++            false
++        }
++    }
++}
++
+ #[derive(Debug)]
+ pub enum Aes128CtrBackendError {
+     #[cfg(feature = "prefers_af_alg")]
+diff --git a/core/catplay_hap/src/chacha/asm/chacha/arm.rs b/core/catplay_hap/src/chacha/asm/chacha/arm.rs
+new file mode 100644
+index 0000000..01270bc
+--- /dev/null
++++ b/core/catplay_hap/src/chacha/asm/chacha/arm.rs
+@@ -0,0 +1,175 @@
++//! 32-bit ARM (ARMv4+/ARMv5TE non-NEON, e.g. ARM926EJ-S) ChaCha20 kernel.
++//!
++//! Keeps `x0..x11` in `r0..r11` and pairs `(x12, x13)` / `(x14, x15)` in `(r12, lr)`,
++//! using ARM's single-cycle barrel shifter (`add`/`eor`/`mov ..., ror #imm`) to execute
++//! each quarter-round in 10 instructions with only two 2-word spills per double-round.
++use core::arch::asm;
++
++pub(super) fn apply(data: &mut [u8], raw: bool, key: &[u32; 8], counter: &mut [u32; 4]) {
++    let mut initial = super::initial_state(key, counter);
++    let aligned = data.as_ptr().addr() & 3 == 0;
++    for chunk in data.chunks_mut(64) {
++        if aligned && chunk.len() == 64 {
++            unsafe {
++                if raw {
++                    block::<false>(&initial, chunk.as_mut_ptr().cast());
++                } else {
++                    block::<true>(&initial, chunk.as_mut_ptr().cast());
++                }
++            }
++        } else {
++            let mut stream = [0u32; 16];
++            unsafe {
++                block::<false>(&initial, stream.as_mut_ptr());
++            }
++            let bytes = unsafe { core::slice::from_raw_parts(stream.as_ptr().cast::<u8>(), chunk.len()) };
++            super::write_stream(chunk, bytes, raw);
++        }
++        initial[12] = initial[12].wrapping_add(1);
++    }
++    counter[0] = initial[12];
++}
++
++macro_rules! qr2 {
++    ($a0:literal, $b0:literal, $c0:literal, $d0:literal, $a1:literal, $b1:literal, $c1:literal, $d1:literal) => {
++        concat!(
++            "add ", $a0, ", ", $a0, ", ", $b0, "\n",
++            "add ", $a1, ", ", $a1, ", ", $b1, "\n",
++            "eor ", $d0, ", ", $d0, ", ", $a0, "\n",
++            "eor ", $d1, ", ", $d1, ", ", $a1, "\n",
++            "add ", $c0, ", ", $c0, ", ", $d0, ", ror #16\n",
++            "add ", $c1, ", ", $c1, ", ", $d1, ", ror #16\n",
++            "eor ", $b0, ", ", $b0, ", ", $c0, "\n",
++            "eor ", $b1, ", ", $b1, ", ", $c1, "\n",
++            "add ", $a0, ", ", $a0, ", ", $b0, ", ror #20\n",
++            "add ", $a1, ", ", $a1, ", ", $b1, ", ror #20\n",
++            "eor ", $d0, ", ", $a0, ", ", $d0, ", ror #16\n",
++            "eor ", $d1, ", ", $a1, ", ", $d1, ", ror #16\n",
++            "add ", $c0, ", ", $c0, ", ", $d0, ", ror #24\n",
++            "add ", $c1, ", ", $c1, ", ", $d1, ", ror #24\n",
++            "eor ", $b0, ", ", $c0, ", ", $b0, ", ror #20\n",
++            "eor ", $b1, ", ", $c1, ", ", $b1, ", ror #20\n",
++            "mov ", $d0, ", ", $d0, ", ror #24\n",
++            "mov ", $d1, ", ", $d1, ", ror #24\n",
++            "mov ", $b0, ", ", $b0, ", ror #25\n",
++            "mov ", $b1, ", ", $b1, ", ror #25\n",
++        )
++    };
++}
++
++macro_rules! emit_word {
++    ($reg:literal) => {
++        concat!(
++            "ldr r11, [r12], #4\n",
++            "add ", $reg, ", ", $reg, ", r11\n",
++            ".if {xor}\n",
++            "ldr r11, [lr]\n",
++            "eor ", $reg, ", ", $reg, ", r11\n",
++            ".endif\n",
++            "str ", $reg, ", [lr], #4\n",
++        )
++    };
++}
++
++#[inline(never)]
++unsafe fn block<const XOR: bool>(initial: &[u32; 16], output: *mut u32) {
++    // LLVM reserves r6 (base), r9 (platform), r11 (frame), and lr on ARM32.
++    // Save/restore {r6, r9, r11, lr} manually while keeping sp 8-byte aligned (16 + 32 = 48 bytes).
++    // Stack layout:
++    //   [sp, #0]  : x12 spill
++    //   [sp, #4]  : x13 spill
++    //   [sp, #8]  : x14 spill
++    //   [sp, #12] : x15 spill
++    //   [sp, #16] : loop counter / x11 scratch
++    //   [sp, #20] : initial pointer
++    //   [sp, #24] : output pointer
++    unsafe {
++        asm!(
++            "stmdb sp!, {{r6, r9, r11, lr}}",
++            "sub sp, sp, #32",
++            "mov r2, #10",
++            "str r2, [sp, #16]",
++            "str r0, [sp, #20]",
++            "str r1, [sp, #24]",
++            "ldr r2, [r0, #56]",
++            "ldr r3, [r0, #60]",
++            "str r2, [sp, #8]",
++            "str r3, [sp, #12]",
++            "mov lr, r0",
++            "ldmia lr!, {{r0-r12}}",
++            "ldr lr, [lr]",
++            "2:",
++            // Column rounds 0 & 1: (0, 4, 8, 12) and (1, 5, 9, 13)
++            qr2!("r0", "r4", "r8", "r12", "r1", "r5", "r9", "lr"),
++            // Swap (x12, x13) <-> (x14, x15)
++            "str r12, [sp, #0]",
++            "str lr, [sp, #4]",
++            "ldr r12, [sp, #8]",
++            "ldr lr, [sp, #12]",
++            // Column rounds 2 & 3: (2, 6, 10, 14) and (3, 7, 11, 15)
++            qr2!("r2", "r6", "r10", "r12", "r3", "r7", "r11", "lr"),
++            // Diagonal rounds 0 & 3: (0, 5, 10, 15) and (3, 4, 9, 14) reuse (x14, x15) in (r12, lr)
++            qr2!("r0", "r5", "r10", "lr", "r3", "r4", "r9", "r12"),
++            // Swap (x14, x15) <-> (x12, x13)
++            "str r12, [sp, #8]",
++            "str lr, [sp, #12]",
++            "ldr r12, [sp, #0]",
++            "ldr lr, [sp, #4]",
++            // Diagonal rounds 1 & 2: (1, 6, 11, 12) and (2, 7, 8, 13)
++            qr2!("r1", "r6", "r11", "r12", "r2", "r7", "r8", "lr"),
++            // Decrement double-round counter; on final iteration [sp, #0] already holds x12
++            "str r12, [sp, #0]",
++            "ldr r12, [sp, #16]",
++            "subs r12, r12, #1",
++            "strne r12, [sp, #16]",
++            "ldrne r12, [sp, #0]",
++            "bne 2b",
++            // Epilogue: add initial state (and optionally XOR destination) into output[0..16]
++            "str lr, [sp, #4]",
++            "str r11, [sp, #16]",
++            "ldr r12, [sp, #20]",
++            "ldr lr, [sp, #24]",
++            emit_word!("r0"),
++            emit_word!("r1"),
++            emit_word!("r2"),
++            emit_word!("r3"),
++            emit_word!("r4"),
++            emit_word!("r5"),
++            emit_word!("r6"),
++            emit_word!("r7"),
++            emit_word!("r8"),
++            emit_word!("r9"),
++            emit_word!("r10"),
++            "ldr r0, [sp, #16]",
++            "ldmia sp, {{r1, r2, r3, r4}}",
++            "ldmia r12, {{r5, r6, r7, r8, r9}}",
++            "add r0, r0, r5",
++            "add r1, r1, r6",
++            "add r2, r2, r7",
++            "add r3, r3, r8",
++            "add r4, r4, r9",
++            ".if {xor}",
++            "ldmia lr, {{r5, r6, r7, r8, r9}}",
++            "eor r0, r0, r5",
++            "eor r1, r1, r6",
++            "eor r2, r2, r7",
++            "eor r3, r3, r8",
++            "eor r4, r4, r9",
++            ".endif",
++            "stmia lr, {{r0, r1, r2, r3, r4}}",
++            "add sp, sp, #32",
++            "ldmia sp!, {{r6, r9, r11, lr}}",
++            inout("r0") initial.as_ptr() => _,
++            inout("r1") output => _,
++            out("r2") _,
++            out("r3") _,
++            out("r4") _,
++            out("r5") _,
++            out("r7") _,
++            out("r8") _,
++            out("r10") _,
++            out("r12") _,
++            xor = const XOR as usize,
++        );
++    }
++}
+diff --git a/core/catplay_hap/src/chacha/asm/chacha/mod.rs b/core/catplay_hap/src/chacha/asm/chacha/mod.rs
+index a232755..2b30adf 100644
+--- a/core/catplay_hap/src/chacha/asm/chacha/mod.rs
++++ b/core/catplay_hap/src/chacha/asm/chacha/mod.rs
+@@ -5,6 +5,14 @@ mod backend;
+ #[cfg(all(target_arch = "arm", target_feature = "neon", target_endian = "little"))]
+ #[path = "neon.rs"]
+ mod backend;
++#[cfg(all(
++    target_arch = "arm",
++    not(target_feature = "neon"),
++    not(target_feature = "thumb-mode"),
++    target_endian = "little",
++))]
++#[path = "arm.rs"]
++mod backend;
+ #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+ #[path = "x86.rs"]
+ mod backend;
+@@ -21,6 +29,12 @@ mod backend;
+         target_feature = "neon",
+         target_endian = "little"
+     ),
++    all(
++        target_arch = "arm",
++        not(target_feature = "neon"),
++        not(target_feature = "thumb-mode"),
++        target_endian = "little",
++    ),
+     target_arch = "riscv32",
+     target_arch = "mips",
+     target_arch = "mips64",
 diff --git a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs b/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
 index 62e7596..382a513 100644
 --- a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs

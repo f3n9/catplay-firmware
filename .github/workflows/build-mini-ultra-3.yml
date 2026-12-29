@@ -45,9 +45,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev libusb-1.0-0-dev libdbus-1-dev
+            build-essential pkg-config libssl-dev libusb-1.0-0-dev libdbus-1-dev \
+            gcc-arm-linux-gnueabi libc6-dev-armel-cross qemu-user
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv5te-unknown-linux-gnueabi
 
       - name: Clone catplay and apply Volvo Lyra MFi-SAP + self-healing patch
         env:
@@ -59,8 +62,18 @@ jobs:
           git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
           git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
 
-      - name: Run unit tests & full c2a typecheck
+      - name: Run unit tests, QEMU ARM926 ChaCha20/Poly1305 asm tests & full c2a typecheck
         run: |
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_hap --test chacha20 --test poly1305 --test cipher_test
+          RUSTC_BOOTSTRAP=1 \
+            CARGO_TARGET_ARMV5TE_UNKNOWN_LINUX_GNUEABI_LINKER=arm-linux-gnueabi-gcc \
+            CARGO_TARGET_ARMV5TE_UNKNOWN_LINUX_GNUEABI_RUNNER="qemu-arm -L /usr/arm-linux-gnueabi -cpu arm926" \
+            cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" \
+              --target armv5te-unknown-linux-gnueabi --release \
+              -p catplay_hap --test chacha20 --test poly1305 --test cipher_test
+          RUSTFLAGS="-C panic=unwind" cargo test \
+            --manifest-path "$GITHUB_WORKSPACE/meta-carplay/recipes-bsp/carlinkit-otalib/Cargo.toml" \
+            --lib -- boot::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_bonjour --lib -- raw::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --lib -- --skip clock::media_pll::tests::test_drift_effect
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test plist_dispatch

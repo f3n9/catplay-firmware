@@ -14,6 +14,8 @@ pub struct CatplayConfig<'a> {
     pub mfi_bus: u32,
     pub mfi_dev_addr: u32,
     pub disable_gadget: bool,
+    pub debug: bool,
+    pub mfi_server: bool,
 }
 
 impl<'a> CatplayConfig<'a> {
@@ -28,7 +30,7 @@ impl<'a> CatplayConfig<'a> {
         };
     }
 
-        pushf!("debug = true\n");
+        pushf!("debug = {}\n", if self.debug { "true" } else { "false" });
         pushf!("persist_dir = \"/persist/\"\n\n");
 
         pushf!("[mfi]\n");
@@ -40,7 +42,10 @@ impl<'a> CatplayConfig<'a> {
         pushf!("timeout_ms = 1000\n\n");
 
         pushf!("[mfi.server]\n");
-        pushf!("enabled = true\n");
+        pushf!(
+            "enabled = {}\n",
+            if self.mfi_server { "true" } else { "false" }
+        );
         pushf!("bind = \"0.0.0.0:9000\"\n\n");
 
         pushf!("[bluetooth]\n");
@@ -89,13 +94,15 @@ fn format_catplay() {
         mfi_bus: 0,
         mfi_dev_addr: 0x10,
         disable_gadget: false,
+        debug: false,
+        mfi_server: false,
         channel: Some("48"),
     }
     .format()
     .unwrap();
     assert_eq!(
         config,
-        r#"debug = true
+        r#"debug = false
 persist_dir = "/persist/"
 
 [mfi]
@@ -107,7 +114,7 @@ dev_addr = 0x10
 timeout_ms = 1000
 
 [mfi.server]
-enabled = true
+enabled = false
 bind = "0.0.0.0:9000"
 
 [bluetooth]
@@ -131,4 +138,27 @@ pinned = false
 udc_car = "udc"
 "#
     );
+}
+
+#[test]
+fn format_catplay_with_debug_and_mfi_server_overrides() {
+    let config = CatplayConfig {
+        ssid: "ssid",
+        wpa_passphrase: "pass",
+        wlan_dev: "wlan0",
+        hci_dev: "hci0",
+        name: "name",
+        udc: "udc",
+        udc_extra: None,
+        mfi_bus: 0,
+        mfi_dev_addr: 0x10,
+        disable_gadget: false,
+        debug: true,
+        mfi_server: true,
+        channel: None,
+    }
+    .format()
+    .unwrap();
+    assert!(config.starts_with("debug = true\n"));
+    assert!(config.contains("[mfi.server]\nenabled = true\n"));
 }

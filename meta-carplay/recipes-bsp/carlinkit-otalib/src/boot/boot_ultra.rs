@@ -234,6 +234,8 @@ impl BootUltra {
                 mfi_bus: boot.hardware.mfi_bus,
                 mfi_dev_addr: boot.hardware.mfi_dev_addr,
                 disable_gadget: false,
+                debug: persist_config.catplay_debug,
+                mfi_server: persist_config.mfi_server,
                 channel: Some(channel),
             };
             if g_iphone_start_delay != 0 {

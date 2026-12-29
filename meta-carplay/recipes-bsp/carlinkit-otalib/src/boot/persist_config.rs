@@ -27,13 +27,16 @@ pub struct PersistConfig {
     /// **DO NOT** enable this option permanently unless you are diagnosing
     /// compatibility with cars that cut the power upon detecting incompatibility.
     pub log_persist: bool,
+    /// Re-enables `debug = true` in `/etc/catplay/catplay.conf` (default `false`).
+    pub catplay_debug: bool,
+    /// Re-enables `[mfi.server] enabled = true` on `0.0.0.0:9000` (default `false`).
+    pub mfi_server: bool,
 }
 
 impl PersistConfig {
     pub fn load() -> Self {
-        let mut config = Self::default();
         let Ok(fd) = SmallFd::open_readonly(CONFIG_PATH) else {
-            return config;
+            return Self::default();
         };
 
         let mut buf = [0u8; 4096];
@@ -48,7 +51,12 @@ impl PersistConfig {
             dmesg!("[boot] /persist/config.txt is too large; ignoring trailing content");
         }
 
-        for line in buf[..len].split(|byte| *byte == b'\n') {
+        Self::parse_bytes(&buf[..len])
+    }
+
+    pub(crate) fn parse_bytes(buf: &[u8]) -> Self {
+        let mut config = Self::default();
+        for line in buf.split(|byte| *byte == b'\n') {
             let Ok(line) = core::str::from_utf8(line) else {
                 continue;
             };
@@ -85,6 +93,16 @@ impl PersistConfig {
                 "log_persist" => {
                     if let Some(enabled) = parse_bool(value) {
                         config.log_persist = enabled;
+                    }
+                }
+                "catplay_debug" => {
+                    if let Some(enabled) = parse_bool(value) {
+                        config.catplay_debug = enabled;
+                    }
+                }
+                "mfi_server" => {
+                    if let Some(enabled) = parse_bool(value) {
+                        config.mfi_server = enabled;
                     }
                 }
                 "rust_log_level" => set_string(&mut config.rust_log_level, value),
@@ -132,5 +150,28 @@ fn parse_bool(value: &str) -> Option<bool> {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PersistConfig;
+
+    #[test]
+    fn defaults_disable_catplay_debug_and_mfi_server() {
+        let cfg = PersistConfig::parse_bytes(b"wifi_name = MyCar\n");
+        assert!(!cfg.catplay_debug);
+        assert!(!cfg.mfi_server);
+    }
+
+    #[test]
+    fn parses_catplay_debug_and_mfi_server_overrides() {
+        let cfg = PersistConfig::parse_bytes(b"catplay_debug = true\nmfi_server = 1\n");
+        assert!(cfg.catplay_debug);
+        assert!(cfg.mfi_server);
+
+        let off = PersistConfig::parse_bytes(b"catplay_debug = off\nmfi_server = false\n");
+        assert!(!off.catplay_debug);
+        assert!(!off.mfi_server);
     }
 }
