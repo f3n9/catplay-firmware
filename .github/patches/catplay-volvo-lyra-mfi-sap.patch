@@ -1,22 +1,158 @@
-From b30d62ac35d31db56a1d268d1e500ccd06115d90 Mon Sep 17 00:00:00 2001
+From b336b31ce0f5dac2d9f678de7d8ee9b62559d6ad Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
-Subject: [PATCH] carplay_tx: enable MFi-SAP /auth-setup for legacy receivers
+Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, exact MAC invite
+ matching, and USB soft-replug self-healing
 
-Enable /auth-setup (et=16) on demand when the remote receiver advertises
-AUDIO_AES_128_MFI_SAP_V1 without HK_PAIRING_AND_ENCRYPT (such as WinCE
-CarPlay plugins like Volvo Lyra), and fall back to unencrypted SETUP if
-/auth-setup is rejected. Modern HomeKit receivers keep the existing fast
-unencrypted SETUP -> /pair-setup upgrade path unchanged.
-
-Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
+1. On-demand MFi-SAP (/auth-setup + AES-CTR stream cipher) when the car
+   advertises AUDIO_AES_128_MFI_SAP_V1 without PAIR_SETUP_MFI (Volvo Lyra),
+   preserving HomeKit transient pairing for modern head units and Volvo OEM Sensus.
+2. Match CarPlayCtrlInvite AirPlay-Receiver-Device-ID MAC against Bonjour
+   deviceid with a 2.5s post-invite grace window so dual-service head units
+   (OEM Sensus + Volvo Lyra on the same USB NCM link) never misconnect to the
+   wrong receiver, while allowing clean receiver preemption/handover when
+   switching between OEM half-screen CarPlay and full-screen Volvo Lyra.
+3. Re-emit VideoConfig (SPS/PPS) alongside an immediate IDR keyframe on
+   RequestUI / ForceKeyFrame so WinCE 7 hardware H.264 VPU surfaces initialize
+   without waiting for stream restart, and clean up closed CarManager sessions
+   in ProdGadget.
+4. Add automatic USB soft-replug self-healing (1.5s UDC unbind/rebind) when
+   CarPlay invites/Bonjour wedge or RTSP sessions repeatedly fail.
 ---
- .../src/carplay_tx/transmitter.rs             | 30 ++++--
- .../src/carplay_tx/transmitter_api.rs         |  3 +
- carplay/catplay_carplay/tests/transmitter.rs  | 96 +++++++++++++++++++
- catplay_carplay_tx_gadget/src/client.rs       |  1 +
- 4 files changed, 124 insertions(+), 6 deletions(-)
+ c2a/catplay_c2a/src/prod_gadget.rs            |  43 ++-
+ c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  |   5 +
+ .../src/proxy_rpc/overlay_manager.rs          |   6 +-
+ .../src/carplay_tx/transmitter.rs             |  30 +-
+ .../src/carplay_tx/transmitter_api.rs         |   3 +
+ .../src/carplay_tx/transmitter_proxy.rs       |  13 +-
+ .../src/ctrl/cp_ctrl_server.rs                | 249 ++++++++++----
+ .../src/screen/tx/screen_tx_proxy.rs          |  90 +++++
+ carplay/catplay_carplay/tests/transmitter.rs  |  96 ++++++
+ catplay_carplay_tx_gadget/src/client.rs       | 312 ++++++++++++++++--
+ .../src/carplay_phone_gadget.rs               |  33 +-
+ .../src/carplay_phone_gadget_tests.rs         |  52 +++
+ 12 files changed, 803 insertions(+), 129 deletions(-)
 
+diff --git a/c2a/catplay_c2a/src/prod_gadget.rs b/c2a/catplay_c2a/src/prod_gadget.rs
+index bdd3853..256ee96 100644
+--- a/c2a/catplay_c2a/src/prod_gadget.rs
++++ b/c2a/catplay_c2a/src/prod_gadget.rs
+@@ -225,6 +225,10 @@ impl Reconcilable for ProdGadget {
+                             return CarPlayRxSession::reject();
+                         };
+ 
++                        if car.proxy_tx.is_closed() {
++                            return CarPlayRxSession::reject();
++                        }
++
+                         let sess = TxAdapter::new(car.proxy_tx.clone());
+                         CarPlayRxSession::new(sess)
+                     }
+@@ -256,19 +260,30 @@ impl Reconcilable for ProdGadget {
+             && let Some(transmitter) = tx.child_mut().pop_transmitter()
+         {
+             debug!("Got a transmitter");
+-            // pending_transmitter.replace(transmitter);
+ 
+             let proxy_chan = mpsc::unbounded();
+             let car_state = ProdGadgetSession { proxy_tx: proxy_chan.0 };
+ 
+-            let transmitter2 = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone());
+-            transmitter2.await.expect("TODO").background();
+-            self.last_tx.lock().unwrap().replace(car_state);
++            match CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone()).await {
++                Ok(manager) => {
++                    manager.background();
++                    self.last_tx.lock().unwrap().replace(car_state);
++                }
++                Err(err) => {
++                    error!("Failed to initialize CarManager for car transmitter: {err}");
++                }
++            }
+         }
+ 
+-        // TODO: this doesn't properly go back to `blocked` after transmit session is closed
+-        rx.child_mut()
+-            .set_invites_blocked(self.last_tx.lock().unwrap().is_none());
++        let has_active_car = {
++            let mut last_tx = self.last_tx.lock().unwrap();
++            if last_tx.as_ref().is_some_and(|s| s.proxy_tx.is_closed()) {
++                debug!("Clearing closed CarManager session from last_tx");
++                last_tx.take();
++            }
++            last_tx.is_some()
++        };
++        rx.child_mut().set_invites_blocked(!has_active_car);
+ 
+         match _status {
+             ProdGadgetState::Initial => ProdGadgetState::WaitingForUdc.into(),
+@@ -283,10 +298,16 @@ impl Reconcilable for ProdGadget {
+                 _ if pending_transmitter.is_some() => ProdGadgetState::WaitingForIPhone.into(),
+                 _ => ProdGadgetState::WaitingForCar.into(),
+             },
+-            ProdGadgetState::WaitingForIPhone => match rx.state() {
+-                Ok(CarPlayWirelessGadgetState::Receiving) => ProdGadgetState::Running.into(),
+-                _ => ProdGadgetState::WaitingForIPhone.into(),
+-            },
++            ProdGadgetState::WaitingForIPhone => {
++                if !has_active_car {
++                    ProdGadgetState::WaitingForCar.into()
++                } else {
++                    match rx.state() {
++                        Ok(CarPlayWirelessGadgetState::Receiving) => ProdGadgetState::Running.into(),
++                        _ => ProdGadgetState::WaitingForIPhone.into(),
++                    }
++                }
++            }
+             ProdGadgetState::Running => {
+                 let still_transmitting = matches!(tx.state(), Ok(CarPlayUsbClientGadgetStatus::Transmitting));
+                 let still_receiving = matches!(rx.state(), Ok(CarPlayWirelessGadgetState::Receiving));
+diff --git a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
+index 491c35d..d57372c 100644
+--- a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
++++ b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
+@@ -623,6 +623,10 @@ impl CarManager {
+             self.modes.on_peer_change_modes_start(cm);
+         }
+ 
++        if matches!(cmd.command(), Command::ForceKeyFrame(_) | Command::RequestUI(_)) {
++            self.overlay.force_keyframe();
++        }
++
+         #[derive(PartialEq, Eq)]
+         enum ProxyType {
+             None,
+@@ -707,6 +711,7 @@ impl CarManager {
+                 warn!("requestUI during overlay!");
+                 self.modes.request_ui();
+                 self.modes.mark_dirty();
++                self.overlay.force_keyframe();
+ 
+                 sleep(Duration::from_millis(100)).await;
+                 cmd.respond_ok();
+diff --git a/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
+index b4560c9..419e2c2 100644
+--- a/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
++++ b/c2a/catplay_c2a/src/proxy_rpc/overlay_manager.rs
+@@ -292,13 +292,17 @@ impl OverlayManager {
+     }
+ 
+     pub fn force_keyframe(&mut self) {
++        if let Some(a) = self.lazy_screen.as_mut() {
++            a.reset_for_keyframe();
++        }
++
+         if let Some(iphone) = self.iphone_peer.as_ref() {
+             iphone.request_keyframe();
+         } else if let Some(a) = self.lazy_screen.as_mut()
+             && self.overlay_current.is_some()
+             && let Some(mut last) = self.overlay_last_keyframe.clone()
+         {
+-            warn!("Force keyframe: overlay frame");
++            warn!("Force keyframe: overlay frame (with fresh SPS/PPS VideoConfig)");
+             self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+             last.pts = (Instant::now() + Duration::from_millis(75)).into();
+             let _ = a.push_frame(last.clone()).now_or_never();
 diff --git a/carplay/catplay_carplay/src/carplay_tx/transmitter.rs b/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
 index e1e358d..90135d4 100644
 --- a/carplay/catplay_carplay/src/carplay_tx/transmitter.rs
@@ -121,6 +257,462 @@ index a61d4cd..2557c91 100644
  }
  
  #[derive(thiserror::Error, Debug, Clone, PartialEq)]
+diff --git a/carplay/catplay_carplay/src/carplay_tx/transmitter_proxy.rs b/carplay/catplay_carplay/src/carplay_tx/transmitter_proxy.rs
+index d3d43a1..a5b0f8f 100644
+--- a/carplay/catplay_carplay/src/carplay_tx/transmitter_proxy.rs
++++ b/carplay/catplay_carplay/src/carplay_tx/transmitter_proxy.rs
+@@ -109,6 +109,17 @@ impl AirPlayTransmitterProxy {
+     fn schedule(&self, cb: impl 'static + Send + for<'a> FnOnce(&'a mut AirPlayTransmitterImpl) -> BoxFuture<'a, ()>) -> Result<(), ()> {
+         self.task_queue.unbounded_send(Box::new(cb)).map_err(|_| ())
+     }
++
++    pub fn close(&self) {
++        if self.closed.borrow().is_none() {
++            self.closed
++                .send_replace(Some(AirPlayTransmitterSessionError::Disconnected(RtspError::Closed)));
++        }
++
++        if let Some(handle) = self.task.lock().unwrap().take() {
++            handle.abort();
++        }
++    }
+ }
+ 
+ impl AirPlayTransmitter for AirPlayTransmitterProxy {
+@@ -141,7 +152,7 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
+         let handle = self.task.lock().unwrap().take();
+         if let Some(handle) = handle {
+             handle.abort();
+-            handle.await.unwrap();
++            let _ = handle.await;
+         }
+     }
+ 
+diff --git a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs b/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
+index 0bbf3b7..d5eb633 100644
+--- a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
++++ b/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
+@@ -1,12 +1,16 @@
+-use std::io;
++use std::{
++    io,
++    time::{Duration, Instant},
++};
+ 
+ use catplay_bonjour::{
+-    Bonjour, BonjourCached, BonjourEntryHandle, BonjourLiveCache, BonjourType,
++    Bonjour, BonjourCached, BonjourEntry, BonjourEntryHandle, BonjourLiveCache, BonjourType,
+     raw::{CarplayCtrlAnnounceParams, MdnsAnnouncer},
+ };
+ use catplay_tokio::TcpServer;
+ use catplay_util::{AsyncShutdown, EventSleeper, mpsc, notify::Notify};
+ use log::{debug, warn};
++use macaddr::MacAddr6;
+ 
+ use crate::{
+     common::{AIRPLAY_TX_IOS_BOARD, AIRPLAY_TX_SDK_VERSION, AirPlayBonjourEntry, AirPlayFeature},
+@@ -38,12 +42,62 @@ pub struct CarPlayCtrlServer {
+ #[derive(Default)]
+ struct InviteStatus {
+     pending: Option<BonjourCached<AirPlayBonjourEntry>>,
+-    cache_miss: bool,
++    cache_miss: Option<PendingInviteMiss>,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct PendingInviteMiss {
++    mac: Option<MacAddr6>,
++    first_seen: Instant,
++}
++
++fn parse_entry_mac(entry: &BonjourEntry<AirPlayBonjourEntry>) -> Option<MacAddr6> {
++    entry.data.deviceid.parse::<MacAddr6>().ok()
++}
++
++fn entry_fallback_rank(entry: &BonjourEntry<AirPlayBonjourEntry>) -> (bool, bool, bool) {
++    let is_lyra = entry.meta.instance_name.to_ascii_lowercase().contains("lyra");
++    let has_mfi_sap = entry.data.features.contains(AirPlayFeature::AUDIO_AES_128_MFI_SAP_V1);
++    let has_cp_ctrl = entry.data.features.contains(AirPlayFeature::CARPLAY_CONTROL);
++    (is_lyra, has_mfi_sap, has_cp_ctrl)
++}
++
++fn select_bonjour_entry<'a, I>(
++    entries: I,
++    target_mac: Option<MacAddr6>,
++    allow_mac_fallback: bool,
++) -> Option<&'a BonjourCached<AirPlayBonjourEntry>>
++where
++    I: IntoIterator<Item = &'a BonjourCached<AirPlayBonjourEntry>>,
++{
++    let candidates: Vec<&'a BonjourCached<AirPlayBonjourEntry>> = entries.into_iter().filter(|c| !c.masked).collect();
++    if candidates.is_empty() {
++        return None;
++    }
++
++    if let Some(mac) = target_mac {
++        if let Some(exact) = candidates
++            .iter()
++            .copied()
++            .find(|c| parse_entry_mac(&c.entry) == Some(mac))
++        {
++            return Some(exact);
++        }
++
++        if !allow_mac_fallback {
++            return None;
++        }
++    }
++
++    candidates
++        .into_iter()
++        .max_by_key(|c| entry_fallback_rank(&c.entry))
+ }
+ 
+ impl CarPlayCtrlServer {
+     const HOSTNAME: &str = "iPhone.local.";
+     const INSTANCE_NAME: &str = "iPhone";
++    const MAC_MATCH_GRACE: Duration = Duration::from_millis(2500);
+ 
+     const USE_BONJOUR: bool = true;
+ 
+@@ -132,40 +186,55 @@ impl CarPlayCtrlServer {
+         if self.invite_status.pending.is_none() {
+             self.invite_status = InviteStatus {
+                 pending: None,
+-                cache_miss: true,
++                cache_miss: Some(PendingInviteMiss {
++                    mac: None,
++                    first_seen: Instant::now(),
++                }),
+             };
+         }
+ 
+         self.notify.notify();
+     }
+ 
++    pub fn has_wedged_invite(&self, timeout: Duration) -> bool {
++        let Some(miss) = self.invite_status.cache_miss else {
++            return false;
++        };
++
++        miss.first_seen.elapsed() >= timeout && self.car_cache.borrow().values().all(|c| c.masked)
++    }
++
+     pub fn pop_invite(&mut self) -> Option<BonjourCached<AirPlayBonjourEntry>> {
+-        if let Some(invite) = self.invite_rx.take() {
++        while let Some(invite) = self.invite_rx.take() {
+             self.process_invite(invite);
+         }
+ 
+-        if let Some(car) = self.car_cache.borrow_and_update().iter().next() {
+-            if self.invite_status.cache_miss {
++        if let Some(miss) = self.invite_status.cache_miss {
++            let allow_fallback = miss.first_seen.elapsed() >= Self::MAC_MATCH_GRACE;
++            let cache = self.car_cache.borrow_and_update();
++            if let Some(matched) = select_bonjour_entry(cache.values(), miss.mac, allow_fallback) {
+                 warn!(
+-                    "Bonjour entry arrived post-invite, unglitching automatically with: {:?}",
+-                    car.1.entry
++                    "Bonjour entry resolved post-invite (mac={:?}, fallback={allow_fallback}, waited={:?}): {:?}",
++                    miss.mac,
++                    miss.first_seen.elapsed(),
++                    matched.entry
+                 );
+-                self.invite_status.pending.replace(car.1.clone());
+-                self.invite_status.cache_miss = false;
+-            } else if !car
+-                .1
+-                .entry
+-                .data
+-                .features
+-                .contains(AirPlayFeature::CARPLAY_CONTROL)
+-                && !self.had_first_invite
++                self.invite_status.pending.replace(matched.clone());
++                self.invite_status.cache_miss = None;
++            }
++        } else {
++            let cache = self.car_cache.borrow_and_update();
++            if !self.had_first_invite
+                 && self.invite_status.pending.is_none()
++                && let Some(legacy) = cache
++                    .values()
++                    .find(|c| !c.masked && !c.entry.data.features.contains(AirPlayFeature::CARPLAY_CONTROL))
+             {
+                 warn!(
+                     "Legacy headunit without CARPLAY_CONTROL flag, inviting self (only once per session): {:?}",
+-                    car.1.entry
++                    legacy.entry
+                 );
+-                self.invite_status.pending.replace(car.1.clone());
++                self.invite_status.pending.replace(legacy.clone());
+                 self.had_first_invite = true;
+             }
+         }
+@@ -174,19 +243,26 @@ impl CarPlayCtrlServer {
+     }
+ 
+     fn process_invite(&mut self, invite: CarPlayCtrlInvite) {
+-        // Don't bother with matching by MAC address for now; assume (realistically) only one AirPlay server on the network
++        let now = Instant::now();
+         let cache = self.car_cache.borrow();
+-        let airplay = cache.iter().next();
+-        let Some(airplay) = airplay else {
+-            warn!("Ignoring carplay-ctrl invite {invite:?} - missing matching AirPlay entry in Bonjour cache");
+-            self.invite_status.cache_miss = true;
++        if let Some(bonjour) = select_bonjour_entry(cache.values(), invite.mac, false) {
++            debug!("Accepted invite {invite:?} with Bonjour {:?}", bonjour.entry);
++            self.invite_status.pending.replace(bonjour.clone());
++            self.invite_status.cache_miss = None;
+             return;
+-        };
++        }
+ 
+-        let bonjour = airplay.1;
+-        debug!("Accepted invite {invite:?} with Bonjour {:?}", bonjour.entry);
+-        self.invite_status.pending.replace(bonjour.clone());
+-        self.invite_status.cache_miss = false;
++        warn!(
++            "Deferring carplay-ctrl invite {invite:?} - waiting for matching AirPlay entry in Bonjour cache (cached={})",
++            cache.len()
++        );
++        self.invite_status.cache_miss = Some(match self.invite_status.cache_miss {
++            Some(prev) if prev.mac == invite.mac => prev,
++            _ => PendingInviteMiss {
++                mac: invite.mac,
++                first_seen: now,
++            },
++        });
+     }
+ }
+ 
+@@ -205,52 +281,79 @@ impl Drop for CarPlayCtrlServer {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use std::{io, net::Ipv4Addr, time::Duration};
++    use std::collections::HashMap;
+ 
+-    use catplay_bonjour::Bonjour;
+-    use catplay_util::AsyncShutdown;
++    use catplay_bonjour::{BonjourCached, BonjourEntry, BonjourMeta};
+     use macaddr::MacAddr6;
+-    use tokio::{spawn, sync::mpsc, time::sleep};
+-
+-    use crate::ctrl::{CarPlayCtrlBonjourEntry, CarPlayCtrlClient, CarPlayCtrlInvite, CarPlayCtrlServer};
+-
+-    // #[tokio::test]
+-    // async fn test_single_invite_and_shutdown() -> io::Result<()> {
+-    //     const _IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
+-    //     const IFACE: &str = "lo";
+-    //     const PORT: u16 = 5050;
+-    //     const ID: &str = "id";
+-    //     const DELAY: Duration = Duration::from_millis(1000);
+-    //     const MAC: MacAddr6 = MacAddr6::new(0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF);
+-
+-    //     setup_test_logger(false);
+-
+-    //     let mut srv = CarPlayCtrlServer::new(ID,  PORT, IFACE)?;
+-
+-    //     let bonjour = Bonjour::with_iface(IFACE)?;
+-
+-    //     let watcher = bonjour.watch::<CarPlayCtrlBonjourEntry>();
+-    //     sleep(DELAY).await;
+ 
+-    //     let entries = watcher.borrow().clone();
+-    //     let entry = entries.values().next().expect("bonjour not found");
+-
+-    //     let client = CarPlayCtrlClient::new(&entry.entry);
+-    //     spawn(async move { client.connect(&MAC, Duration::from_millis(1000)).await.expect("failed to connect") });
+-
+-    //     // Test single invite
+-    //     sleep(DELAY).await;
+-
+-    //     let invite = srv.pop_invite().expect("expected invite");
+-    //     assert_eq!(invite, CarPlayCtrlInvite::new(MAC));
+-
+-    //     // Test shutdown
+-
+-    //     srv.shutdown().await;
++    use super::select_bonjour_entry;
++    use crate::common::{AirPlayBonjourEntry, AirPlayFeature, AirPlayStatus};
++
++    fn make_entry(instance_name: &str, deviceid: &str, features: AirPlayFeature) -> BonjourCached<AirPlayBonjourEntry> {
++        let meta = BonjourMeta {
++            iface: "eth0".into(),
++            hostname: "OTA-IHU-wec7.local.".into(),
++            port: 5000,
++            ips: vec![],
++            addrs: vec![],
++            txt: HashMap::new(),
++            service_type: "_airplay._tcp.local.".into(),
++            instance_name: instance_name.into(),
++            fullname: format!("{instance_name}._airplay._tcp.local."),
++        };
++        let data = AirPlayBonjourEntry {
++            srcvers: "365.10.4".into(),
++            pi: None,
++            pk: String::new(),
++            protovers: "1.0".into(),
++            model: "Volvo,IHU".into(),
++            flags: AirPlayStatus::AUDIO,
++            features,
++            deviceid: deviceid.into(),
++            vv: String::new(),
++            pw: String::new(),
++        };
++        BonjourCached::new(BonjourEntry::new(meta, data))
++    }
+ 
+-    //     let client = CarPlayCtrlClient::new(&entry.entry);
+-    //     client.connect(&MAC, Duration::from_millis(1000)).await.expect_err("Connection refused");
++    #[test]
++    fn select_bonjour_entry_matches_exact_mac_over_other_cached_entries() {
++        let sensus = make_entry(
++            "My Volvo Car",
++            "BC:42:8C:C2:4B:E8",
++            AirPlayFeature::CAR | AirPlayFeature::CARPLAY_CONTROL | AirPlayFeature::PAIR_SETUP_MFI,
++        );
++        let lyra = make_entry(
++            "Volvo Lyra",
++            "02:00:00:02:12:01",
++            AirPlayFeature::CAR | AirPlayFeature::CARPLAY_CONTROL | AirPlayFeature::AUDIO_AES_128_MFI_SAP_V1,
++        );
++        let entries = [sensus, lyra];
++
++        let lyra_mac: MacAddr6 = "02:00:00:02:12:01".parse().unwrap();
++        let picked = select_bonjour_entry(entries.iter(), Some(lyra_mac), false).unwrap();
++        assert_eq!(picked.entry.meta.instance_name, "Volvo Lyra");
++
++        let sensus_mac: MacAddr6 = "bc:42:8c:c2:4b:e8".parse().unwrap();
++        let picked = select_bonjour_entry(entries.iter(), Some(sensus_mac), false).unwrap();
++        assert_eq!(picked.entry.meta.instance_name, "My Volvo Car");
++    }
+ 
+-    //     Ok(())
+-    // }
++    #[test]
++    fn select_bonjour_entry_waits_for_lyra_instead_of_misconnecting_to_sensus() {
++        let sensus = make_entry(
++            "My Volvo Car",
++            "BC:42:8C:C2:4B:E8",
++            AirPlayFeature::CAR | AirPlayFeature::CARPLAY_CONTROL,
++        );
++        let entries = [sensus];
++        let lyra_mac: MacAddr6 = "02:00:00:02:12:01".parse().unwrap();
++
++        // Within grace window: must NOT pick OEM Sensus when Lyra invited us.
++        assert!(select_bonjour_entry(entries.iter(), Some(lyra_mac), false).is_none());
++
++        // After grace window expires (for head units with mismatched header MAC): allow fallback.
++        let fallback = select_bonjour_entry(entries.iter(), Some(lyra_mac), true).unwrap();
++        assert_eq!(fallback.entry.meta.instance_name, "My Volvo Car");
++    }
+ }
+diff --git a/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs b/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs
+index 46cceb9..1a6d9a5 100644
+--- a/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs
++++ b/carplay/catplay_carplay/src/screen/tx/screen_tx_proxy.rs
+@@ -47,6 +47,15 @@ impl ScreenTransmitProxy {
+             needs_keyframe: true,
+         }
+     }
++
++    /// Forces the next transmitted frame to be a keyframe preceded by a fresh `VideoConfig` (SPS/PPS) packet.
++    ///
++    /// Hardware H.264 decoders on embedded head units (e.g. WinCE 7 / i.MX6 VPU in Volvo Lyra) drop IDR frames
++    /// if their video surface attached after the initial `VideoConfig` packet.
++    pub fn reset_for_keyframe(&mut self) {
++        self.last_config = None;
++        self.needs_keyframe = true;
++    }
+ }
+ 
+ impl ScreenTransmitSink for ScreenTransmitProxy {
+@@ -148,3 +157,84 @@ impl Drop for ScreenTransmitProxy {
+         self.notify_frame_added.notify();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::{
++        collections::VecDeque,
++        sync::{Arc, Mutex},
++        time::{Duration, Instant},
++    };
++
++    use bytes::BytesMut;
++    use catplay_util::notify::Notify;
++
++    use super::ScreenTransmitProxy;
++    use crate::{
++        screen::tx::{
++            screen_tx_session::ScreenTransmitOp,
++            screen_tx_sink::{ScreenTransmitError, ScreenTransmitSink},
++        },
++        video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame},
++    };
++
++    fn dummy_config() -> AvccConfigExtended {
++        AvccConfigExtended {
++            hevc: false,
++            avcc: AvccConfig {
++                nal_size_len: 4,
++                sps_pps: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80],
++            },
++            video_latency: Duration::from_millis(25),
++            width: 800,
++            height: 928,
++            respect_timestamps: true,
++            view_area: [[0; 8]; 2],
++        }
++    }
++
++    fn dummy_frame(config: AvccConfigExtended, is_keyframe: bool) -> EncodedVideoFrame {
++        EncodedVideoFrame {
++            pts: Instant::now().into(),
++            width: 800,
++            height: 928,
++            data: BytesMut::from(&[0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }][..]),
++            config: Some(config),
++            nal_offsets: None,
++            is_keyframe: Some(is_keyframe),
++            chacha_tag_buf: BytesMut::new(),
++            header_buf: BytesMut::new(),
++        }
++    }
++
++    #[tokio::test]
++    async fn reset_for_keyframe_reemits_video_config_and_rejects_delta_frames() {
++        let queue = Arc::new(Mutex::new(VecDeque::new()));
++        let closed = Arc::new(Mutex::new(false));
++        let mut proxy = ScreenTransmitProxy::new(Duration::from_millis(25), queue.clone(), closed, Notify::new(), Notify::new(), 8);
++        let cfg = dummy_config();
++
++        proxy.push_frame(dummy_frame(cfg.clone(), true)).await.unwrap();
++        proxy.push_frame(dummy_frame(cfg.clone(), false)).await.unwrap();
++        {
++            let ops = queue.lock().unwrap();
++            assert_eq!(ops.len(), 3);
++            assert!(matches!(ops[0], ScreenTransmitOp::Configure(_)));
++            assert!(matches!(ops[1], ScreenTransmitOp::Frame(_)));
++            assert!(matches!(ops[2], ScreenTransmitOp::Frame(_)));
++        }
++        queue.lock().unwrap().clear();
++
++        proxy.reset_for_keyframe();
++        assert!(matches!(
++            proxy.push_frame(dummy_frame(cfg.clone(), false)).await,
++            Err((ScreenTransmitError::NeedsKeyframe, _))
++        ));
++
++        proxy.push_frame(dummy_frame(cfg, true)).await.unwrap();
++        let ops = queue.lock().unwrap();
++        assert_eq!(ops.len(), 2);
++        assert!(matches!(ops[0], ScreenTransmitOp::Configure(_)));
++        assert!(matches!(ops[1], ScreenTransmitOp::Frame(_)));
++    }
++}
 diff --git a/carplay/catplay_carplay/tests/transmitter.rs b/carplay/catplay_carplay/tests/transmitter.rs
 index ae0d225..873bdb6 100644
 --- a/carplay/catplay_carplay/tests/transmitter.rs
@@ -267,10 +859,137 @@ index ae0d225..873bdb6 100644
 +    assert!(matches!(transmitter.raw_streams().cipher, AirPlayStreamEncryption::None));
 +}
 diff --git a/catplay_carplay_tx_gadget/src/client.rs b/catplay_carplay_tx_gadget/src/client.rs
-index 9316a03..6f282ae 100644
+index 9316a03..f9dbe53 100644
 --- a/catplay_carplay_tx_gadget/src/client.rs
 +++ b/catplay_carplay_tx_gadget/src/client.rs
-@@ -93,6 +93,7 @@ impl CarPlayUsbClientGadget {
+@@ -1,6 +1,6 @@
+ use std::{
+     io,
+-    sync::{Arc, Mutex},
++    sync::{Arc, Mutex, Weak},
+     time::{Duration, Instant},
+ };
+ 
+@@ -25,6 +25,13 @@ use log::{debug, error, info, warn};
+ 
+ use crate::carplay_client_session::CarPlayClientSession;
+ 
++fn is_same_receiver(a: &BonjourEntry<AirPlayBonjourEntry>, b: &BonjourEntry<AirPlayBonjourEntry>) -> bool {
++    if !a.data.deviceid.is_empty() && !b.data.deviceid.is_empty() {
++        return a.data.deviceid.eq_ignore_ascii_case(&b.data.deviceid);
++    }
++    a.meta.fullname == b.meta.fullname
++}
++
+ /// CarPlay transmitter (iPhone)
+ pub struct CarPlayUsbClientGadget {
+     g: Reconciler<CarPlayPhoneGadget>,
+@@ -33,6 +40,7 @@ pub struct CarPlayUsbClientGadget {
+     homekit: HomekitStorageRef,
+ 
+     last_session_id: Option<String>,
++    usb_epoch_session_id: Option<String>,
+     last_announce: Option<Instant>,
+     ctrl_server: Option<CarPlayCtrlServer>,
+ 
+@@ -41,12 +49,31 @@ pub struct CarPlayUsbClientGadget {
+     pending_transmitter: Option<AirPlayTransmitterProxyRef>,
+     pending_transmitter_error: Option<AirPlayTransmitterSessionError>,
+ 
+-    transmitting: Arc<Mutex<bool>>,
++    active_peer: Option<BonjourEntry<AirPlayBonjourEntry>>,
++    active_transmitter: Option<Weak<AirPlayTransmitterProxy>>,
++    next_transmit_gen: u64,
++    transmitting_gen: Arc<Mutex<Option<u64>>>,
++    transmitting_started_at: Option<Instant>,
+     transmitting_end_notify: Notify,
++
++    waiting_invite_since: Option<Instant>,
++    had_stable_session_in_usb_epoch: bool,
++    consecutive_short_failures: u32,
++    idle_soft_replugs: u32,
++    failure_soft_replugs: u32,
++    last_soft_replug_at: Option<Instant>,
+ }
+ 
+ impl CarPlayUsbClientGadget {
+     const RESTART_DELAY: Duration = Duration::from_millis(1000);
++    const STABLE_SESSION_THRESHOLD: Duration = Duration::from_secs(8);
++    const WEDGED_BONJOUR_TIMEOUT: Duration = Duration::from_secs(6);
++    const FIRST_IDLE_INVITE_TIMEOUT: Duration = Duration::from_secs(15);
++    const NEXT_IDLE_INVITE_TIMEOUT: Duration = Duration::from_secs(25);
++    const SOFT_REPLUG_COOLDOWN_RESET: Duration = Duration::from_secs(60);
++    const FAILURES_BEFORE_SOFT_REPLUG: u32 = 2;
++    const MAX_IDLE_SOFT_REPLUGS: u32 = 2;
++    const MAX_FAILURE_SOFT_REPLUGS: u32 = 3;
+ 
+     pub fn new(
+         iphone_instance: &str,
+@@ -62,6 +89,7 @@ impl CarPlayUsbClientGadget {
+                 homekit,
+                 bonjour_id: bonjour_id.into(),
+                 last_session_id: None,
++                usb_epoch_session_id: None,
+                 last_announce: None,
+ 
+                 ctrl_server: None,
+@@ -69,13 +97,45 @@ impl CarPlayUsbClientGadget {
+                 pending_transmitter: None,
+                 pending_error: None,
+                 pending_transmitter_error: None,
+-                transmitting: Default::default(),
++
++                active_peer: None,
++                active_transmitter: None,
++                next_transmit_gen: 0,
++                transmitting_gen: Default::default(),
++                transmitting_started_at: None,
+                 transmitting_end_notify: Default::default(),
++
++                waiting_invite_since: None,
++                had_stable_session_in_usb_epoch: false,
++                consecutive_short_failures: 0,
++                idle_soft_replugs: 0,
++                failure_soft_replugs: 0,
++                last_soft_replug_at: None,
+             },
+             Ok(CarPlayUsbClientGadgetStatus::Initial),
+         ))
+     }
+ 
++    fn abort_active_session(&mut self) {
++        self.pending_connect.take();
++        if let Some(tx) = self.pending_transmitter.take() {
++            tx.close();
++        }
++        if let Some(tx) = self.active_transmitter.take().and_then(|w| w.upgrade()) {
++            tx.close();
++        }
++        *self.transmitting_gen.lock().unwrap() = None;
++        self.transmitting_started_at = None;
++        self.active_peer = None;
++    }
++
++    fn trigger_soft_replug(&mut self, reason: &'static str) {
++        self.last_soft_replug_at = Some(Instant::now());
++        self.abort_active_session();
++        self.waiting_invite_since = None;
++        self.g.child_mut().request_soft_replug(reason);
++    }
++
+     fn connect_bonjour(&mut self, invite: &BonjourEntry<AirPlayBonjourEntry>) -> ClientResult<()> {
+         // The USB NCM link to the car only has an IPv6 link-local address on our side. Some head
+         // units (seen on GWM/Harman "GWMV2HH") list an IPv4 address first in their Bonjour entry,
+@@ -87,12 +147,16 @@ impl CarPlayUsbClientGadget {
+             .or_else(|| addrs.first())
+             .ok_or(CarPlayUsbClientGadgetError::UnexpectedState)?;
+ 
++        self.active_peer = Some(invite.clone());
++        self.waiting_invite_since = None;
++
+         let bootstrap = AirPlayTransmitterBootstrap {
+             homekit: self.homekit.clone(),
+             peer_ip,
              // Features that can be proxied to an iPhone (only enabled towards the iPhone if also enabled by the car).
              controller_features: vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas],
              remote_homekit_id: invite.data.pi,
@@ -278,6 +997,515 @@ index 9316a03..6f282ae 100644
          };
  
          self.pending_connect
+@@ -154,28 +218,42 @@ impl CarPlayUsbClientGadget {
+     }
+ 
+     pub fn force_unlock(&mut self) {
+-        *self.transmitting.lock().unwrap() = false;
++        self.abort_active_session();
+         self.transmitting_end_notify.notify();
+     }
+ 
+     pub fn pop_transmitter(&mut self) -> Option<TeardownGuard<AirPlayTransmitterProxyRef>> {
+         let t = self.pending_transmitter.take()?;
+ 
+-        let mut transmitting = self.transmitting.lock().unwrap();
++        self.next_transmit_gen = self.next_transmit_gen.wrapping_add(1);
++        let my_gen = self.next_transmit_gen;
++        self.active_transmitter = Some(Arc::downgrade(&t));
++        self.transmitting_started_at = Some(Instant::now());
++        self.waiting_invite_since = None;
+ 
+-        if *transmitting {
+-            debug!("??? Already transmitting during pop_transmitter");
++        {
++            let mut transmitting = self.transmitting_gen.lock().unwrap();
++            if transmitting.is_some() {
++                debug!("Replacing previous transmitting generation with gen={my_gen}");
++            }
++            *transmitting = Some(my_gen);
+         }
+ 
+-        *transmitting = true;
+-
+         Some(TeardownGuard::new(t, {
+-            let transmitting = self.transmitting.clone();
++            let transmitting_gen = self.transmitting_gen.clone();
+             let transmitting_end_notify = self.transmitting_end_notify.clone();
+             move || {
+-                debug!("Dropping transmitting guard!");
+-                *transmitting.lock().unwrap() = false;
+-                transmitting_end_notify.notify();
++                let mut lock = transmitting_gen.lock().unwrap();
++                if *lock == Some(my_gen) {
++                    debug!("Dropping transmitting guard (gen={my_gen})!");
++                    *lock = None;
++                    transmitting_end_notify.notify();
++                } else {
++                    debug!(
++                        "Ignoring stale transmitting guard drop (gen={my_gen}, current={:?})",
++                        *lock
++                    );
++                }
+             }
+         }))
+     }
+@@ -187,8 +265,7 @@ impl AsyncShutdown for CarPlayUsbClientGadget {
+             ctrl_server.shutdown().await;
+         }
+ 
+-        self.pending_connect.take();
+-        self.pending_transmitter.take();
++        self.abort_active_session();
+         self.g.shutdown().await;
+     }
+ }
+@@ -198,6 +275,7 @@ impl EventSleeper for CarPlayUsbClientGadget {
+         event_select!(
+             self.ctrl_server,
+             self.pending_connect,
++            self.transmitting_end_notify,
+             sleeper(self.g.sleep()),
+             deadline_after(Duration::from_millis(100))
+         )
+@@ -219,7 +297,8 @@ impl Reconcilable for CarPlayUsbClientGadget {
+                 ctrl_server.shutdown().await;
+             }
+ 
+-            self.pending_connect.take();
++            self.abort_active_session();
++            self.waiting_invite_since = None;
+             self.last_announce = None;
+             self.last_session_id = None;
+         }
+@@ -248,9 +327,6 @@ impl Reconcilable for CarPlayUsbClientGadget {
+         };
+ 
+         // Invite turned into connection attempt and that connection attempt turned into failure.
+-        // Likely a timeout (overloaded HU) or too old CarPlay version and a failed handshake.
+-        // If HU sends another invite then try again; there's likely no use to forcefully
+-        // turn one invite into multiple reconnect attempts.
+         if let Some(connect) = self.pending_connect.as_mut()
+             && let Some(result) = connect.take()
+         {
+@@ -261,6 +337,19 @@ impl Reconcilable for CarPlayUsbClientGadget {
+                     self.pending_transmitter.replace(transmitter);
+                 }
+                 Err(err) => {
++                    self.active_peer = None;
++                    self.consecutive_short_failures += 1;
++                    warn!(
++                        "CarPlay RTSP bootstrap failed: {err} (consecutive failures: {})",
++                        self.consecutive_short_failures
++                    );
++                    if self.consecutive_short_failures >= Self::FAILURES_BEFORE_SOFT_REPLUG
++                        && self.failure_soft_replugs < Self::MAX_FAILURE_SOFT_REPLUGS
++                    {
++                        self.failure_soft_replugs += 1;
++                        self.consecutive_short_failures = 0;
++                        self.trigger_soft_replug("repeated CarPlay RTSP bootstrap failures");
++                    }
+                     self.pending_error.replace(err);
+                 }
+             };
+@@ -270,14 +359,6 @@ impl Reconcilable for CarPlayUsbClientGadget {
+             return Err(err)?;
+         }
+ 
+-        // Transmitter reached error status after successful handshake, but before being picked up by the user.
+-        // TODO: fixme
+-        // if let Some(a) = self.pending_transmitter.as_mut()
+-        //     && let Err(err) = a().await
+-        // {
+-        //     return Err(err)?;
+-        // }
+-
+         let CarPlayPhoneGadgetStatus::CarPlaySession {
+             iface,
+             session_id,
+@@ -286,6 +367,8 @@ impl Reconcilable for CarPlayUsbClientGadget {
+         } = g_status
+         else {
+             // CarPlay gadget inactive
++            self.usb_epoch_session_id = None;
++            self.waiting_invite_since = None;
+             if let Some(mut ctrl_server) = self.ctrl_server.take() {
+                 debug!("Shutting down old CarPlayCtrlServer");
+                 ctrl_server.shutdown().await;
+@@ -294,6 +377,13 @@ impl Reconcilable for CarPlayUsbClientGadget {
+             return Ok(CarPlayUsbClientGadgetStatus::WaitingForUsbAccessory);
+         };
+ 
++        if self.usb_epoch_session_id.as_ref() != Some(&session_id) {
++            self.usb_epoch_session_id = Some(session_id.clone());
++            self.had_stable_session_in_usb_epoch = false;
++            self.consecutive_short_failures = 0;
++            self.waiting_invite_since = Some(Instant::now());
++        }
++
+         if self.last_session_id.as_ref() != Some(&session_id) {
+             debug!("Cleaning up old session");
+             if let Some(mut ctrl_server) = self.ctrl_server.take() {
+@@ -301,6 +391,51 @@ impl Reconcilable for CarPlayUsbClientGadget {
+             }
+ 
+             self.last_session_id.replace(session_id);
++            if self.waiting_invite_since.is_none() {
++                self.waiting_invite_since = Some(Instant::now());
++            }
++        }
++
++        // Track active RTSP session stability and detect rapid disconnects.
++        let currently_transmitting = self.transmitting_gen.lock().unwrap().is_some();
++        if currently_transmitting {
++            if !self.had_stable_session_in_usb_epoch
++                && self
++                    .transmitting_started_at
++                    .is_some_and(|t| t.elapsed() >= Self::STABLE_SESSION_THRESHOLD)
++            {
++                info!(
++                    "CarPlay RTSP session stable (>= {:?}), resetting USB self-heal counters",
++                    Self::STABLE_SESSION_THRESHOLD
++                );
++                self.had_stable_session_in_usb_epoch = true;
++                self.consecutive_short_failures = 0;
++                self.idle_soft_replugs = 0;
++                self.failure_soft_replugs = 0;
++            }
++        } else if let Some(started_at) = self.transmitting_started_at.take() {
++            let lived = started_at.elapsed();
++            self.active_peer = None;
++            self.active_transmitter = None;
++            self.waiting_invite_since = Some(Instant::now());
++
++            if lived < Self::STABLE_SESSION_THRESHOLD {
++                self.consecutive_short_failures += 1;
++                warn!(
++                    "CarPlay RTSP session ended prematurely after {lived:?} (consecutive short failures: {})",
++                    self.consecutive_short_failures
++                );
++                if self.consecutive_short_failures >= Self::FAILURES_BEFORE_SOFT_REPLUG
++                    && self.failure_soft_replugs < Self::MAX_FAILURE_SOFT_REPLUGS
++                {
++                    self.failure_soft_replugs += 1;
++                    self.consecutive_short_failures = 0;
++                    self.trigger_soft_replug("repeated short-lived CarPlay RTSP sessions");
++                    return Ok(CarPlayUsbClientGadgetStatus::WaitingForUsbAccessory);
++                }
++            } else {
++                self.consecutive_short_failures = 0;
++            }
+         }
+ 
+         if self.ctrl_server.is_none() {
+@@ -316,18 +451,43 @@ impl Reconcilable for CarPlayUsbClientGadget {
+         if let Some(ctrl_server) = self.ctrl_server.as_mut()
+             && let Some(invite) = ctrl_server.pop_invite()
+         {
+-            match *_status {
++            if self
++                .last_soft_replug_at
++                .is_some_and(|t| t.elapsed() >= Self::SOFT_REPLUG_COOLDOWN_RESET)
++            {
++                self.failure_soft_replugs = 0;
++            }
++
++            match _status {
+                 CarPlayUsbClientGadgetStatus::WaitingForInvite => {
+                     return Ok(CarPlayUsbClientGadgetStatus::Invited { invite: invite.entry });
+                 }
+-                CarPlayUsbClientGadgetStatus::Invited { .. } | CarPlayUsbClientGadgetStatus::Connecting => {
+-                    warn!("Droping excess invite; already connecting")
++                CarPlayUsbClientGadgetStatus::Invited { .. }
++                | CarPlayUsbClientGadgetStatus::Connecting
++                | CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup
++                | CarPlayUsbClientGadgetStatus::Transmitting => {
++                    let current_peer = match _status {
++                        CarPlayUsbClientGadgetStatus::Invited { invite: cur } => Some(cur),
++                        _ => self.active_peer.as_ref(),
++                    };
++                    if current_peer.is_some_and(|cur| is_same_receiver(cur, &invite.entry)) {
++                        warn!(
++                            "Dropping duplicate invite from active receiver {:?} while in {:?}",
++                            invite.entry.meta.fullname, _status
++                        );
++                    } else {
++                        info!(
++                            "Switching CarPlay receiver to {:?} (preempting {:?})",
++                            invite.entry.meta.fullname,
++                            current_peer.map(|c| c.meta.fullname.as_str())
++                        );
++                        self.abort_active_session();
++                        self.consecutive_short_failures = 0;
++                        return Ok(CarPlayUsbClientGadgetStatus::Invited { invite: invite.entry });
++                    }
+                 }
+-                CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup => warn!("Dropping excess invite; transmitter ready for pick up"),
+-                CarPlayUsbClientGadgetStatus::Transmitting => warn!("Droping excess invite; already transmitting"),
+-
+                 _ => {
+-                    warn!("Droping excess invite")
++                    warn!("Dropping excess invite in state {_status:?}");
+                 }
+             }
+         }
+@@ -349,11 +509,93 @@ impl Reconcilable for CarPlayUsbClientGadget {
+             return Ok(CarPlayUsbClientGadgetStatus::Connecting);
+         }
+ 
++        // Watchdog 1: Car sent carplay-ctrl invite on :60000, but its _airplay._tcp Bonjour never arrived.
++        if self.pending_connect.is_none()
++            && self.pending_transmitter.is_none()
++            && !currently_transmitting
++            && self.failure_soft_replugs < Self::MAX_FAILURE_SOFT_REPLUGS
++            && self
++                .ctrl_server
++                .as_ref()
++                .is_some_and(|srv| srv.has_wedged_invite(Self::WEDGED_BONJOUR_TIMEOUT))
++        {
++            self.failure_soft_replugs += 1;
++            self.trigger_soft_replug("received carplay-ctrl invite without AirPlay Bonjour");
++            return Ok(CarPlayUsbClientGadgetStatus::WaitingForUsbAccessory);
++        }
++
++        // Watchdog 2: Fresh USB CarPlaySession stuck in WaitingForInvite without ever establishing a session.
++        let idle_timeout = if self.idle_soft_replugs == 0 {
++            Self::FIRST_IDLE_INVITE_TIMEOUT
++        } else {
++            Self::NEXT_IDLE_INVITE_TIMEOUT
++        };
++        if !self.had_stable_session_in_usb_epoch
++            && self.pending_connect.is_none()
++            && self.pending_transmitter.is_none()
++            && !currently_transmitting
++            && self.idle_soft_replugs < Self::MAX_IDLE_SOFT_REPLUGS
++            && self
++                .waiting_invite_since
++                .is_some_and(|since| since.elapsed() >= idle_timeout)
++        {
++            self.idle_soft_replugs += 1;
++            self.trigger_soft_replug("timed out waiting for CarPlay invite on USB session");
++            return Ok(CarPlayUsbClientGadgetStatus::WaitingForUsbAccessory);
++        }
++
+         match () {
+             _ if self.pending_transmitter.is_some() => Ok(CarPlayUsbClientGadgetStatus::TransmitterReadyForPickup),
+             _ if self.pending_connect.is_some() => Ok(CarPlayUsbClientGadgetStatus::Connecting),
+-            _ if *self.transmitting.lock().unwrap() => Ok(CarPlayUsbClientGadgetStatus::Transmitting),
++            _ if currently_transmitting => Ok(CarPlayUsbClientGadgetStatus::Transmitting),
+             _ => Ok(CarPlayUsbClientGadgetStatus::WaitingForInvite),
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::collections::HashMap;
++
++    use catplay_bonjour::{BonjourEntry, BonjourMeta};
++    use catplay_carplay::common::{AirPlayBonjourEntry, AirPlayFeature, AirPlayStatus};
++
++    use super::is_same_receiver;
++
++    fn sample_entry(instance_name: &str, deviceid: &str) -> BonjourEntry<AirPlayBonjourEntry> {
++        let meta = BonjourMeta {
++            iface: "eth0".into(),
++            hostname: "OTA-IHU-wec7.local.".into(),
++            port: 5000,
++            ips: vec![],
++            addrs: vec![],
++            txt: HashMap::new(),
++            service_type: "_airplay._tcp.local.".into(),
++            instance_name: instance_name.into(),
++            fullname: format!("{instance_name}._airplay._tcp.local."),
++        };
++        let data = AirPlayBonjourEntry {
++            srcvers: "365.10.4".into(),
++            pi: None,
++            pk: String::new(),
++            protovers: "1.0".into(),
++            model: "Volvo,IHU".into(),
++            flags: AirPlayStatus::AUDIO,
++            features: AirPlayFeature::CAR | AirPlayFeature::CARPLAY_CONTROL,
++            deviceid: deviceid.into(),
++            vv: String::new(),
++            pw: String::new(),
++        };
++        BonjourEntry::new(meta, data)
++    }
++
++    #[test]
++    fn distinguishes_oem_sensus_and_volvo_lyra_while_deduping_same_receiver() {
++        let sensus = sample_entry("My Volvo Car", "BC:42:8C:C2:4B:E8");
++        let lyra_upper = sample_entry("Volvo Lyra", "02:00:00:02:12:01");
++        let lyra_lower = sample_entry("Volvo Lyra", "02:00:00:02:12:01".to_ascii_lowercase().as_str());
++
++        assert!(!is_same_receiver(&sensus, &lyra_upper));
++        assert!(is_same_receiver(&lyra_upper, &lyra_lower));
++    }
++}
+diff --git a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs b/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
+index 62e7596..382a513 100644
+--- a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
++++ b/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
+@@ -9,7 +9,9 @@ use catplay_iap2_client::{
+     tokio::{AsyncClient, AsyncClientStream, IAP2Fd},
+ };
+ use catplay_iap2_usb::{NcmHelper, UdcHelper};
+-use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, Reconcilable, Reconciler, deadline, deadline_after, event_select};
++use catplay_util::{
++    AsyncShutdown, EventReconciler, EventSleeper, Reconcilable, Reconciler, deadline, deadline_after, event_select, notify::Notify,
++};
+ use log::{debug, error, info, warn};
+ 
+ use catplay_iap2_usb::{GadgetError, GadgetResult};
+@@ -60,6 +62,9 @@ pub enum CarPlayPhoneGadgetError {
+     #[error("Failed to open the current iAP2 pipe: {0}")]
+     FailedIap2Pipe(GadgetError),
+ 
++    #[error("USB soft-replug requested: {0}")]
++    SoftReplugRequested(&'static str),
++
+     #[error("State machine has entered invalid state")]
+     UnexpectedState,
+ }
+@@ -127,10 +132,13 @@ pub struct CarPlayPhoneGadget {
+     csm: CsmSessionCallback,
+     burst_wakeups: bool,
+     iap2_deadline: Option<Instant>,
++    soft_replug_reason: Option<&'static str>,
++    notify: Notify,
+ }
+ 
+ impl CarPlayPhoneGadget {
+     const RESTART_DELAY: Duration = Duration::from_millis(1000);
++    const SOFT_REPLUG_DELAY: Duration = Duration::from_millis(1500);
+     const ACCESSORY_DETECT_TIMEOUT: Duration = Duration::from_millis(5000);
+     const TIMEOUT_IAP2_NEGOTIATE: Duration = Duration::from_millis(8000);
+ 
+@@ -158,10 +166,20 @@ impl CarPlayPhoneGadget {
+             csm,
+             burst_wakeups: false,
+             iap2_deadline: None,
++            soft_replug_reason: None,
++            notify: Notify::new(),
+         };
+         Ok(Reconciler::new(me, Ok(CarPlayPhoneGadgetStatus::Initial)))
+     }
+ 
++    pub fn request_soft_replug(&mut self, reason: &'static str) {
++        if self.soft_replug_reason.is_none() {
++            warn!("Scheduling USB soft-replug ({reason})");
++            self.soft_replug_reason = Some(reason);
++            self.notify.notify();
++        }
++    }
++
+     async fn shutdown_iap2(&mut self) {
+         if let Some(mut iap2) = self.accessory_iap2.take() {
+             iap2.shutdown().await;
+@@ -222,6 +240,7 @@ impl EventSleeper for CarPlayPhoneGadget {
+         event_select!(
+             self.gadget,
+             self.accessory_iap2,
++            self.notify,
+             self.iap2_deadline.map(deadline),
+             deadline_after(if self.burst_wakeups {
+                 Duration::from_millis(20)
+@@ -260,15 +279,25 @@ impl Reconcilable for CarPlayPhoneGadget {
+ 
+     async fn render(&mut self, prev: PhoneState, update: Instant) -> PhoneState {
+         let Ok(status) = prev else {
++            self.soft_replug_reason = None;
+             let err = prev.err().unwrap();
++            let delay = match err {
++                CarPlayPhoneGadgetError::SoftReplugRequested(_) => Self::SOFT_REPLUG_DELAY,
++                _ => Self::RESTART_DELAY,
++            };
+ 
+-            if update.elapsed() > Self::RESTART_DELAY {
++            if update.elapsed() > delay {
+                 return CarPlayPhoneGadgetStatus::Initial.into();
+             }
+ 
+             return err.into();
+         };
+ 
++        if let Some(reason) = self.soft_replug_reason.take() {
++            warn!("Executing USB soft-replug ({reason})");
++            return CarPlayPhoneGadgetError::SoftReplugRequested(reason).into();
++        }
++
+         if status == CarPlayPhoneGadgetStatus::Initial {
+             if self.pinned {
+                 return CarPlayPhoneGadgetStatus::WaitingForAccessory { pinned: true }.into();
+diff --git a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget_tests.rs b/usb/catplay_iap2_usb_host/src/carplay_phone_gadget_tests.rs
+index e8e430f..50a2cde 100644
+--- a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget_tests.rs
++++ b/usb/catplay_iap2_usb_host/src/carplay_phone_gadget_tests.rs
+@@ -135,6 +135,8 @@ async fn absent_pipe_waits_for_notification_or_negotiation_timeout() {
+         csm: Arc::new(|| Box::new(CsmSessionCallbacks::noop())),
+         burst_wakeups: false,
+         iap2_deadline: None,
++        soft_replug_reason: None,
++        notify: Notify::new(),
+     };
+     let waiting = Ok(CarPlayPhoneGadgetStatus::WaitingForIAp2Session);
+     let update = Instant::now();
+@@ -156,3 +158,53 @@ async fn absent_pipe_waits_for_notification_or_negotiation_timeout() {
+     assert!(gadget.burst_wakeups);
+     assert!(gadget.iap2_deadline.is_none());
+ }
++
++#[tokio::test]
++async fn soft_replug_enters_reset_and_waits_for_soft_replug_delay() {
++    let mut gadget = CarPlayPhoneGadget {
++        iphone_instance: format!("missing-test-instance-{}", Uuid::new_v4()),
++        pinned: false,
++        udc: None,
++        gadget: None,
++        accessory: Some(AccessoryData {
++            vid: String::new(),
++            pid: String::new(),
++            manufacturer: String::new(),
++            product: String::new(),
++            ncm: Some("eth0".into()),
++        }),
++        accessory_iap2: None,
++        csm: Arc::new(|| Box::new(CsmSessionCallbacks::noop())),
++        burst_wakeups: false,
++        iap2_deadline: None,
++        soft_replug_reason: None,
++        notify: Notify::new(),
++    };
++
++    let active = Ok(CarPlayPhoneGadgetStatus::CarPlaySession {
++        session_id: "sess-1".into(),
++        iface: "eth0".into(),
++        ipv6_ll: "fe80::1".parse().unwrap(),
++    });
++    gadget.request_soft_replug("test wedged lyra");
++    tokio::time::timeout(Duration::from_secs(1), gadget.sleep())
++        .await
++        .unwrap();
++
++    let state = gadget.render(active, Instant::now()).await;
++    assert_eq!(state, Err(CarPlayPhoneGadgetError::SoftReplugRequested("test wedged lyra")));
++    let state = gadget.on_update(state).await;
++    assert!(gadget.accessory.is_none());
++
++    // Still disconnected at 1.2s (< 1.5s SOFT_REPLUG_DELAY)
++    let state = gadget
++        .render(state, Instant::now() - Duration::from_millis(1200))
++        .await;
++    assert_eq!(state, Err(CarPlayPhoneGadgetError::SoftReplugRequested("test wedged lyra")));
++
++    // Recovers to Initial after SOFT_REPLUG_DELAY (> 1.5s)
++    let state = gadget
++        .render(state, Instant::now() - Duration::from_millis(1600))
++        .await;
++    assert_eq!(state, Ok(CarPlayPhoneGadgetStatus::Initial));
++}
 -- 
 2.56.1
 

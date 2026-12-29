@@ -8,15 +8,34 @@ on:
         required: true
         default: "e1cf6b0"
         type: string
+      verify_only:
+        description: "Only verify patch & run Rust unit tests (skip Yocto firmware build)"
+        required: false
+        default: false
+        type: boolean
+      sstate_run_id:
+        description: "Optional run ID to reuse sstate-cache from (leave empty to auto-discover latest)"
+        required: false
+        default: ""
+        type: string
+      force_rebuild_toolchain:
+        description: "Force rebuilding Stage 1 toolchain instead of reusing cached sstate"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   verify-patch:
     name: Verify patch & run unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      sstate_run_id: ${{ steps.find_sstate.outputs.run_id }}
+      sstate_artifact_name: ${{ steps.find_sstate.outputs.artifact_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,11 +44,12 @@ jobs:
       - name: Install host test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libusb-1.0-0-dev
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libusb-1.0-0-dev libdbus-1-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Clone catplay and apply Volvo Lyra MFi-SAP patch
+      - name: Clone catplay and apply Volvo Lyra MFi-SAP + self-healing patch
         env:
           CATPLAY_REF: ${{ inputs.catplay_ref || 'e1cf6b0' }}
         run: |
@@ -39,16 +59,77 @@ jobs:
           git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
           git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
 
-      - name: Run transmitter unit tests & typecheck tx gadget
+      - name: Run unit tests & full c2a typecheck
         run: |
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test transmitter
-          cargo check --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_tx_gadget
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_usb_host --lib
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_tx_gadget --lib
+          cargo check --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --no-default-features --features ui
           curl -fsSL https://mirrors.edge.kernel.org/yocto-sources/zlib-1.3.2.tar.gz | sha256sum | grep -q '^bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 '
           curl -fsSL https://ffmpeg.org/releases/ffmpeg-8.0.tar.gz | sha256sum | grep -q '^cce1136d38c389e6baaa452d6babc384cb2d3a9406ebe48c36a48f3ee115d8df '
+
+      - name: Discover reusable sstate-cache artifact from previous runs
+        id: find_sstate
+        if: ${{ !inputs.verify_only && !inputs.force_rebuild_toolchain }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RUN_ID: ${{ inputs.sstate_run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          input_run_id = os.environ.get("INPUT_RUN_ID", "").strip()
+          out_path = os.environ["GITHUB_OUTPUT"]
+          preferred_names = ("anyka-full-sstate", "anyka-toolchain-sstate")
+
+          if input_run_id:
+              endpoint = f"repos/{repo}/actions/runs/{input_run_id}/artifacts?per_page=100"
+          else:
+              endpoint = f"repos/{repo}/actions/artifacts?per_page=100"
+
+          raw = subprocess.check_output(["gh", "api", endpoint], text=True)
+          artifacts = [
+              a for a in json.loads(raw).get("artifacts", [])
+              if not a.get("expired", True)
+          ]
+          artifacts.sort(key=lambda a: a.get("created_at", ""), reverse=True)
+
+          chosen = None
+          for target_name in preferred_names:
+              for a in artifacts:
+                  if a.get("name") == target_name:
+                      chosen = a
+                      break
+              if chosen is not None:
+                  break
+
+          if input_run_id and chosen is None:
+              print(f"ERROR: No non-expired sstate artifact found on run {input_run_id}", file=sys.stderr)
+              sys.exit(1)
+
+          run_id = ""
+          artifact_name = ""
+          if chosen is not None:
+              run_id = str(input_run_id or chosen.get("workflow_run", {}).get("id", ""))
+              artifact_name = chosen["name"]
+              print(f"Reusing cached artifact '{artifact_name}' from run {run_id} (created {chosen.get('created_at')})")
+          else:
+              print("No reusable sstate artifact found; Stage 1 toolchain build will run.")
+
+          with open(out_path, "a", encoding="utf-8") as f:
+              f.write(f"run_id={run_id}\n")
+              f.write(f"artifact_name={artifact_name}\n")
+          PY
 
   toolchain:
     name: Stage 1 - Build Yocto Clang & Rust Toolchain
     needs: verify-patch
+    if: ${{ !inputs.verify_only && needs.verify-patch.outputs.sstate_run_id == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
@@ -87,6 +168,7 @@ jobs:
 
       - name: Reclaim build tmp/downloads space & archive sstate-cache
         run: |
+          rm -rf "$RUNNER_TEMP/catplay"
           docker volume rm catplay-bitbake-anyka-downloads || true
           mkdir -p "$RUNNER_TEMP/sstate-bundle"
           docker run --rm \
@@ -103,11 +185,17 @@ jobs:
           name: anyka-toolchain-sstate
           path: ${{ runner.temp }}/sstate-bundle/
           compression-level: 1
-          retention-days: 1
+          retention-days: 7
 
   firmware:
     name: Stage 2 - Build Mini Ultra 3 Firmware
-    needs: toolchain
+    needs: [verify-patch, toolchain]
+    if: >-
+      always() &&
+      !inputs.verify_only &&
+      needs.verify-patch.result == 'success' &&
+      (needs.toolchain.result == 'success' ||
+       (needs.toolchain.result == 'skipped' && needs.verify-patch.outputs.sstate_run_id != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
@@ -128,9 +216,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends 7zip
 
-      - uses: actions/download-artifact@v4
+      - name: Download sstate-cache from current run
+        if: ${{ needs.verify-patch.outputs.sstate_run_id == '' }}
+        uses: actions/download-artifact@v4
         with:
           name: anyka-toolchain-sstate
+          path: ${{ runner.temp }}/sstate-bundle
+
+      - name: Download cached sstate-cache from previous run
+        if: ${{ needs.verify-patch.outputs.sstate_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify-patch.outputs.sstate_artifact_name }}
+          run-id: ${{ needs.verify-patch.outputs.sstate_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           path: ${{ runner.temp }}/sstate-bundle
 
       - name: Restore sstate-cache and hashserv Docker volumes
@@ -180,3 +279,26 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Archive full sstate-cache for fast incremental rebuilds
+        continue-on-error: true
+        run: |
+          rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/catplay"
+          docker volume rm catplay-bitbake-anyka-downloads || true
+          mkdir -p "$RUNNER_TEMP/full-sstate"
+          docker run --rm \
+            -v catplay-bitbake-anyka-sstate-cache:/sstate:ro \
+            -v catplay-bitbake-anyka-cache:/cache \
+            -v "$RUNNER_TEMP/full-sstate:/out" \
+            ubuntu:24.04 \
+            bash -ec "rm -rf /cache/build/tmp* && \
+                      tar -cf /out/sstate-cache.tar -C /sstate . && \
+                      if [ -d /cache/build/cache ]; then tar -cf /out/hashserv-cache.tar -C /cache/build/cache .; fi"
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: anyka-full-sstate
+          path: ${{ runner.temp }}/full-sstate/
+          compression-level: 1
+          retention-days: 7
