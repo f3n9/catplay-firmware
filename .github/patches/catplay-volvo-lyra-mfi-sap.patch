@@ -1,11 +1,11 @@
-From b336b31ce0f5dac2d9f678de7d8ee9b62559d6ad Mon Sep 17 00:00:00 2001
+From 28192a869fa8bc328aebf24bffa2ece98cebe7c7 Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
 Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, exact MAC invite
  matching, and USB soft-replug self-healing
 
 1. On-demand MFi-SAP (/auth-setup + AES-CTR stream cipher) when the car
-   advertises AUDIO_AES_128_MFI_SAP_V1 without PAIR_SETUP_MFI (Volvo Lyra),
+   advertises AUDIO_AES_128_MFI_SAP_V1 without HK_PAIRING_AND_ENCRYPT (Volvo Lyra),
    preserving HomeKit transient pairing for modern head units and Volvo OEM Sensus.
 2. Match CarPlayCtrlInvite AirPlay-Receiver-Device-ID MAC against Bonjour
    deviceid with a 2.5s post-invite grace window so dual-service head units
@@ -289,7 +289,7 @@ index d3d43a1..a5b0f8f 100644
      }
  
 diff --git a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs b/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
-index 0bbf3b7..d5eb633 100644
+index 0bbf3b7..d0dc174 100644
 --- a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
 +++ b/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
 @@ -1,12 +1,16 @@
@@ -570,7 +570,7 @@ index 0bbf3b7..d5eb633 100644
 +        let sensus = make_entry(
 +            "My Volvo Car",
 +            "BC:42:8C:C2:4B:E8",
-+            AirPlayFeature::CAR | AirPlayFeature::CARPLAY_CONTROL | AirPlayFeature::PAIR_SETUP_MFI,
++            AirPlayFeature::CAR | AirPlayFeature::CARPLAY_CONTROL | AirPlayFeature::HK_PAIRING_AND_ENCRYPT,
 +        );
 +        let lyra = make_entry(
 +            "Volvo Lyra",
