@@ -236,10 +236,16 @@ jobs:
         with:
           remove-browsers: true
 
-      - name: Install 7zip (7zz) for --pack-artifacts
+      - name: Install 7-Zip for packing and verification
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends 7zip
+          # Match find_archiver() in .ci/build-fw.py.
+          archiver="$(command -v 7zz || command -v 7z)" || {
+            echo "::error::7-Zip installation did not provide 7zz or 7z on PATH"
+            exit 1
+          }
+          echo "CATPLAY_ARCHIVER=$archiver" >> "$GITHUB_ENV"
 
       - name: Download sstate-cache from current run
         if: ${{ needs.verify-patch.outputs.sstate_run_id == '' }}
@@ -329,7 +335,7 @@ jobs:
           grep -Fx "MACHINE=$machine" version
           grep -Ex 'CATPLAY_C2A_SHA256=[0-9a-f]{64}' version
           unpacked="$(mktemp -d)"
-          7zz x -o"$unpacked" "$machine.7z"
+          "$CATPLAY_ARCHIVER" x -o"$unpacked" "$machine.7z"
           diff -qr "$bundle" "$unpacked/$machine"
           gzip -dc "$machine.c2aota.gz" | cmp - "$bundle/$machine.c2aota"
           python3 - "$bundle/$machine" <<'PY'
