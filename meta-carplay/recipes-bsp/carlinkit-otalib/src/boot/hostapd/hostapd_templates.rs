@@ -8,6 +8,7 @@ macro_rules! concat_nl {
 
 pub const HOSTAPD_ULTRA: &str = concat_nl!(
     "interface=wlan0",
+    "ctrl_interface=/var/run/hostapd",
     "driver=nl80211",
     "channel=48",
     "ieee80211n=1",

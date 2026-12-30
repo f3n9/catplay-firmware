@@ -95,6 +95,7 @@ fn format_hostapd() {
     assert_eq!(
         config,
         r#"interface=wlan0
+ctrl_interface=/var/run/hostapd
 driver=nl80211
 channel=44
 ieee80211n=1
@@ -114,6 +115,8 @@ he_basic_mcs_nss_set=65532
 vendor_elements=DD4500A0400000020022010A424D57436172506C61790203424D57030F4632352D4E425445766F2D3037313604030001A90606E03501B89DFC0706E03501B89DFCDD0400A04000
 
 assocresp_elements=7f0400000080
+beacon_int=25
+dtim_period=1
 "#
     );
 }

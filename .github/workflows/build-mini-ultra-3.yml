@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       catplay_ref:
-        description: "catplay-labs/catplay commit or branch to patch"
+        description: "CatPlay ref (must resolve to the pinned V2.5 baseline)"
         required: true
-        default: "e1cf6b0"
+        default: "e1cf6b04bc2ffba7033274e017ecca68106352ae"
         type: string
       verify_only:
         description: "Only verify patch & run Rust unit tests (skip Yocto firmware build)"
@@ -27,6 +27,10 @@ on:
 permissions:
   contents: read
   actions: read
+
+env:
+  CATPLAY_BASE_SHA: e1cf6b04bc2ffba7033274e017ecca68106352ae
+  CATPLAY_RELEASE: V2.5
 
 jobs:
   verify-patch:
@@ -54,10 +58,11 @@ jobs:
 
       - name: Clone catplay and apply Volvo Lyra MFi-SAP + self-healing patch
         env:
-          CATPLAY_REF: ${{ inputs.catplay_ref || 'e1cf6b0' }}
+          CATPLAY_REF: ${{ inputs.catplay_ref || env.CATPLAY_BASE_SHA }}
         run: |
           git clone https://github.com/catplay-labs/catplay.git "$RUNNER_TEMP/catplay"
-          git -C "$RUNNER_TEMP/catplay" checkout "$CATPLAY_REF"
+          git -C "$RUNNER_TEMP/catplay" checkout --detach "$CATPLAY_REF"
+          test "$(git -C "$RUNNER_TEMP/catplay" rev-parse HEAD)" = "$CATPLAY_BASE_SHA"
           git -C "$RUNNER_TEMP/catplay" config user.name "CatPlay CI"
           git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
           git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
@@ -73,9 +78,9 @@ jobs:
               -p catplay_hap --test chacha20 --test poly1305 --test cipher_test
           RUSTFLAGS="-C panic=unwind" cargo test \
             --manifest-path "$GITHUB_WORKSPACE/meta-carplay/recipes-bsp/carlinkit-otalib/Cargo.toml" \
-            --lib -- boot:: --skip boot::hostapd::hostapd_formatter::format_hostapd
+            --lib -- boot::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_tracing --lib
-          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_link --lib
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_link -p catplay_iap2_client --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_bonjour --lib -- raw::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --lib -- --skip clock::media_pll::tests::test_drift_effect
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test plist_dispatch
@@ -166,10 +171,11 @@ jobs:
 
       - name: Clone and patch catplay source
         env:
-          CATPLAY_REF: ${{ inputs.catplay_ref || 'e1cf6b0' }}
+          CATPLAY_REF: ${{ inputs.catplay_ref || env.CATPLAY_BASE_SHA }}
         run: |
           git clone https://github.com/catplay-labs/catplay.git "$RUNNER_TEMP/catplay"
-          git -C "$RUNNER_TEMP/catplay" checkout "$CATPLAY_REF"
+          git -C "$RUNNER_TEMP/catplay" checkout --detach "$CATPLAY_REF"
+          test "$(git -C "$RUNNER_TEMP/catplay" rev-parse HEAD)" = "$CATPLAY_BASE_SHA"
           git -C "$RUNNER_TEMP/catplay" config user.name "CatPlay CI"
           git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
           git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
@@ -230,10 +236,16 @@ jobs:
         with:
           remove-browsers: true
 
-      - name: Install 7zip (7zz) for --pack-artifacts
+      - name: Install 7-Zip for packing and verification
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends 7zip
+          # Match find_archiver() in .ci/build-fw.py.
+          archiver="$(command -v 7zz || command -v 7z)" || {
+            echo "::error::7-Zip installation did not provide 7zz or 7z on PATH"
+            exit 1
+          }
+          echo "CATPLAY_ARCHIVER=$archiver" >> "$GITHUB_ENV"
 
       - name: Download sstate-cache from current run
         if: ${{ needs.verify-patch.outputs.sstate_run_id == '' }}
@@ -270,16 +282,28 @@ jobs:
 
       - name: Clone and patch catplay source
         env:
-          CATPLAY_REF: ${{ inputs.catplay_ref || 'e1cf6b0' }}
+          CATPLAY_REF: ${{ inputs.catplay_ref || env.CATPLAY_BASE_SHA }}
         run: |
           git clone https://github.com/catplay-labs/catplay.git "$RUNNER_TEMP/catplay"
-          git -C "$RUNNER_TEMP/catplay" checkout "$CATPLAY_REF"
+          git -C "$RUNNER_TEMP/catplay" checkout --detach "$CATPLAY_REF"
+          test "$(git -C "$RUNNER_TEMP/catplay" rev-parse HEAD)" = "$CATPLAY_BASE_SHA"
           git -C "$RUNNER_TEMP/catplay" config user.name "CatPlay CI"
           git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
           git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
 
       - name: Build recovery + Mini Ultra 3 firmware bundle
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C "$RUNNER_TEMP/catplay" rev-parse HEAD^)" = "$CATPLAY_BASE_SHA"
+          build_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "CATPLAY_BUILD_UTC=$build_utc" >> "$GITHUB_ENV"
+          cat >> .ci/config/local.conf <<EOF
+
+          CATPLAY_RELEASE = "$CATPLAY_RELEASE"
+          CATPLAY_FIRMWARE_SHA = "$GITHUB_SHA"
+          CATPLAY_BASE_SHA = "$CATPLAY_BASE_SHA"
+          CATPLAY_BUILD_UTC = "$build_utc"
+          EOF
           python3 .ci/build-fw.py \
             --firmware-dir "$GITHUB_WORKSPACE" \
             --catplay-dir "$RUNNER_TEMP/catplay" \
@@ -289,12 +313,54 @@ jobs:
             --pack-artifacts \
             --artifacts-output "$RUNNER_TEMP/out"
 
+      - name: Verify release contents and checksum the extracted files
+        run: |
+          set -euo pipefail
+          machine=ak3918av130-aic8800d80
+          bundle="$RUNNER_TEMP/out/tmp-c2a/$machine"
+          cd "$RUNNER_TEMP/out/c2a"
+          for file in "$machine.7z" "$machine.c2aota.gz" "$bundle/version" \
+              "$bundle/$machine.c2aflash" "$bundle/$machine.c2aota" "$bundle/$machine.fitImage" \
+              "$bundle/$machine"-u-boot-{proper,spl,staging-spl,nor}.bin \
+              "$bundle/tools/anyka-recovery-tpl.bin" \
+              "$bundle/tools"/{wizard,recov,reboot2recovery,fel_client,flash,uploader,cpbox_client,anyka_bootrom}.py; do
+            test -s "$file" || { echo "::error::Missing or empty: $file"; exit 1; }
+          done
+          cp "$bundle/version" version
+          test "$(wc -l < version)" -eq 6
+          grep -Fx "VERSION=$CATPLAY_RELEASE" version
+          grep -Fx "FIRMWARE_GIT_SHA=$GITHUB_SHA" version
+          grep -Fx "CATPLAY_BASE_SHA=$CATPLAY_BASE_SHA" version
+          grep -Fx "BUILD_UTC=$CATPLAY_BUILD_UTC" version
+          grep -Fx "MACHINE=$machine" version
+          grep -Ex 'CATPLAY_C2A_SHA256=[0-9a-f]{64}' version
+          unpacked="$(mktemp -d)"
+          "$CATPLAY_ARCHIVER" x -o"$unpacked" "$machine.7z"
+          diff -qr "$bundle" "$unpacked/$machine"
+          gzip -dc "$machine.c2aota.gz" | cmp - "$bundle/$machine.c2aota"
+          python3 - "$bundle/$machine" <<'PY'
+          from pathlib import Path
+          import sys
+
+          # spinor-modern.conf: 128 KiB boot0, then the FIT containing the runtime EROFS.
+          prefix = sys.argv[1]
+          fit = Path(prefix + ".fitImage").read_bytes()
+          flash = Path(prefix + ".c2aflash").read_bytes()
+          ota = Path(prefix + ".c2aota").read_bytes()
+          if len(flash) != 16 * 1024 * 1024 or not flash.startswith(fit, 128 * 1024) or fit not in ota:
+              sys.exit("Packaged flash/OTA does not match the Mini Ultra 3 FIT")
+          PY
+          sha256sum "$machine.7z" "$machine.c2aota.gz" version > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
       - uses: actions/upload-artifact@v4
         with:
           name: ak3918av130-aic8800d80-volvo-lyra-firmware
           path: |
             ${{ runner.temp }}/out/c2a/ak3918av130-aic8800d80.7z
             ${{ runner.temp }}/out/c2a/ak3918av130-aic8800d80.c2aota.gz
+            ${{ runner.temp }}/out/c2a/version
+            ${{ runner.temp }}/out/c2a/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
