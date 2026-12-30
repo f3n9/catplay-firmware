@@ -1,4 +1,4 @@
-From 3a3fa1f6a605077b680d76e8ceddb1dec337424e Mon Sep 17 00:00:00 2001
+From 01ed425d763fed03f17f577c25799d3c5826b2fa Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
 Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, dynamic viewAreas, iAP2
@@ -592,7 +592,7 @@ index e5582f2..224b55c 100644
 +    }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
-index 491c35d..575d232 100644
+index 491c35d..8aad6d3 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 @@ -5,7 +5,10 @@ use catplay_carplay::{
@@ -804,9 +804,9 @@ index 491c35d..575d232 100644
 -                let command0 = cmd.command().clone();
 -                ainfo!("Proxying car command {:?}", command0.clone());
 +                if cmd_type == CommandType::HidSendReport {
-+                    debug!("Proxying car command {:?}", command);
++                    debug!("Proxying car command {:?}", &command);
 +                } else {
-+                    ainfo!("Proxying car command {:?}", command);
++                    ainfo!("Proxying car command {:?}", cmd.command());
 +                }
  
                  let task = CarToIphoneCommandTask::new(phone, cmd, command);
