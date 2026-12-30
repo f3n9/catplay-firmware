@@ -16,9 +16,17 @@ catplay_bin=/usr/bin/catplay_c2a
 pidfile=/var/run/catplay.pid
 logfile=/var/log/catplay.log
 
+rotate_logfile() {
+    if [ -s "$logfile" ]; then
+        tail -c 65536 "$logfile" > "${logfile}.prev" 2>/dev/null || true
+        : > "$logfile"
+    fi
+}
+
 case "$1" in
     start)
         echo -n "Starting catplay: "
+        rotate_logfile
         start-stop-daemon --start --quiet \
             --background \
             --make-pidfile --pidfile "$pidfile" \
@@ -35,6 +43,7 @@ case "$1" in
         start-stop-daemon --stop --quiet --pidfile "$pidfile"
         echo "."
         echo -n "Starting catplay: "
+        rotate_logfile
         start-stop-daemon --start --quiet \
             --background \
             --make-pidfile --pidfile "$pidfile" \

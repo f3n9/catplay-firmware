@@ -74,6 +74,8 @@ jobs:
           RUSTFLAGS="-C panic=unwind" cargo test \
             --manifest-path "$GITHUB_WORKSPACE/meta-carplay/recipes-bsp/carlinkit-otalib/Cargo.toml" \
             --lib -- boot:: --skip boot::hostapd::hostapd_formatter::format_hostapd
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_tracing --lib
+          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_link --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_bonjour --lib -- raw::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --lib -- --skip clock::media_pll::tests::test_drift_effect
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test plist_dispatch
