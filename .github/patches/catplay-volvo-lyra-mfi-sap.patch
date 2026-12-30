@@ -1,4 +1,4 @@
-From 01ed425d763fed03f17f577c25799d3c5826b2fa Mon Sep 17 00:00:00 2001
+From 56b901ab8ccdbe9e9b4809dab17f29f143b7c2df Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
 Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, dynamic viewAreas, iAP2
@@ -13,7 +13,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  c2a/catplay_c2a/src/main_init.rs              |   3 +
  c2a/catplay_c2a/src/prod_gadget.rs            | 112 ++-
  .../src/proxy_rpc/alt_screen_manager.rs       |  71 ++
- c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  | 386 ++++++++-
+ c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  | 387 ++++++++-
  .../proxy_rpc/car_to_iphone_command_task.rs   |  23 +-
  .../src/proxy_rpc/overlay_manager.rs          |  12 +-
  c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    | 352 +++++++-
@@ -66,7 +66,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  core/catplay_tracing/src/logger.rs            | 127 ++-
  .../src/carplay_phone_gadget.rs               |  33 +-
  .../src/carplay_phone_gadget_tests.rs         |  52 ++
- 60 files changed, 4208 insertions(+), 698 deletions(-)
+ 60 files changed, 4209 insertions(+), 698 deletions(-)
  create mode 100644 catplay_carplay_tx_gadget/src/iap2_bridge.rs
  create mode 100644 core/catplay_hap/src/chacha/asm/chacha/arm.rs
 
@@ -592,7 +592,7 @@ index e5582f2..224b55c 100644
 +    }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
-index 491c35d..8aad6d3 100644
+index 491c35d..5694277 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/car_manager.rs
 @@ -5,7 +5,10 @@ use catplay_carplay::{
@@ -797,7 +797,7 @@ index 491c35d..8aad6d3 100644
  
          match proxy {
              ProxyType::None => {
-@@ -660,8 +726,11 @@ impl CarManager {
+@@ -660,8 +726,12 @@ impl CarManager {
                  }
  
                  let command = cmd.command().clone();
@@ -806,12 +806,13 @@ index 491c35d..8aad6d3 100644
 +                if cmd_type == CommandType::HidSendReport {
 +                    debug!("Proxying car command {:?}", &command);
 +                } else {
-+                    ainfo!("Proxying car command {:?}", cmd.command());
++                    let command_for_log = command.clone();
++                    ainfo!("Proxying car command {:?}", command_for_log);
 +                }
  
                  let task = CarToIphoneCommandTask::new(phone, cmd, command);
                  peer.car_to_iphone_proxy.push_back(task);
-@@ -692,6 +761,7 @@ impl CarManager {
+@@ -692,6 +762,7 @@ impl CarManager {
              }
              Command::ForceKeyFrame(_) => {
                  self.overlay.force_keyframe();
@@ -819,7 +820,7 @@ index 491c35d..8aad6d3 100644
                  cmd.respond_ok();
              }
              Command::HidSendReport(_) => {
-@@ -703,10 +773,23 @@ impl CarManager {
+@@ -703,10 +774,23 @@ impl CarManager {
                  self.night_mode = v.night_mode;
                  cmd.respond_ok();
              }
@@ -845,7 +846,7 @@ index 491c35d..8aad6d3 100644
  
                  sleep(Duration::from_millis(100)).await;
                  cmd.respond_ok();
-@@ -716,11 +799,92 @@ impl CarManager {
+@@ -716,11 +800,92 @@ impl CarManager {
      }
  }
  
@@ -939,7 +940,7 @@ index 491c35d..8aad6d3 100644
  
      PROXIED_FEATURES
          .into_iter()
-@@ -733,6 +897,26 @@ fn restrict_to_main_display(info: &mut InfoMessageResponse) {
+@@ -733,6 +898,26 @@ fn restrict_to_main_display(info: &mut InfoMessageResponse) {
      info.displays.truncate(1);
  }
  
@@ -966,7 +967,7 @@ index 491c35d..8aad6d3 100644
  impl Drop for CarManager {
      fn drop(&mut self) {
          // TODO ensure closed in all cases
-@@ -841,13 +1025,149 @@ mod tests {
+@@ -841,13 +1026,149 @@ mod tests {
      #[test]
      fn negotiation_never_enables_features_that_are_not_proxied() {
          // Both sides support these features, but CatPlay cannot proxy them as-is.
