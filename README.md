@@ -10,3 +10,13 @@ Depdendencies:
 ## Flashing tools
 
 Run the flasher scripts with `pipx run wizard.py` (or `uv run wizard.py`). Dependencies are installed automatically. See `docs/` for device guides.
+
+## Mini Ultra 3 / Volvo Lyra V2.5
+
+The [Mini Ultra 3 workflow](.github/workflows/build-mini-ultra-3.yml) targets **`ak3918av130-aic8800d80`** only. Its cumulative patch requires CatPlay `e1cf6b04bc2ffba7033274e017ecca68106352ae`. Use `verify_only` to check the patch and run tests without building firmware.
+
+Extract the GitHub artifact ZIP first. From the directory containing `SHA256SUMS`, run `sha256sum -c SHA256SUMS` (macOS: `shasum -a 256 -c SHA256SUMS`). The three entries cover `ak3918av130-aic8800d80.7z`, `ak3918av130-aic8800d80.c2aota.gz` and `version`, **not** the ZIP or decompressed OTA.
+
+Compare the verified `version` with `cat /etc/catplay/version` on the device. It records `VERSION`, `FIRMWARE_GIT_SHA`, `CATPLAY_BASE_SHA`, `BUILD_UTC`, `MACHINE` and `CATPLAY_C2A_SHA256` as one `KEY=value` per line. Compare `sha256sum /usr/bin/catplay_c2a` with `CATPLAY_C2A_SHA256` in the downloaded file. The service restores the runtime copy from `/usr/share/catplay/version` at start. Checksums detect mismatches; they do not authenticate the download.
+
+The 5/14/26-second reconnect watchdog only refreshes local discovery and invitations. At 14 seconds it rebuilds Bonjour and reports the result of a read-only `hostapd_cli ping`. It never selects or disconnects Wi-Fi clients. Artwork reception is limited to four concurrent transfers and 2 MiB in total per link. Transfers expire after 15 seconds without data progress.

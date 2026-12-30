@@ -16,6 +16,13 @@ catplay_bin=/usr/bin/catplay_c2a
 pidfile=/var/run/catplay.pid
 logfile=/var/log/catplay.log
 
+# /etc can be a fresh tmpfs after pivot_root.
+if [ -s /usr/share/catplay/version ] && { [ "$1" = start ] || [ "$1" = restart ]; }; then
+    if ! (mkdir -p /etc/catplay && cp /usr/share/catplay/version /etc/catplay/version); then
+        echo "Cannot restore /etc/catplay/version from the running image" >&2
+    fi
+fi
+
 rotate_logfile() {
     if [ -s "$logfile" ]; then
         tail -c 65536 "$logfile" > "${logfile}.prev" 2>/dev/null || true
