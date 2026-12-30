@@ -19,4 +19,6 @@ Extract the GitHub artifact ZIP first. From the directory containing `SHA256SUMS
 
 Compare the verified `version` with `cat /etc/catplay/version` on the device. It records `VERSION`, `FIRMWARE_GIT_SHA`, `CATPLAY_BASE_SHA`, `BUILD_UTC`, `MACHINE` and `CATPLAY_C2A_SHA256` as one `KEY=value` per line. Compare `sha256sum /usr/bin/catplay_c2a` with `CATPLAY_C2A_SHA256` in the downloaded file. The service restores the runtime copy from `/usr/share/catplay/version` at start. Checksums detect mismatches; they do not authenticate the download.
 
-The 5/14/26-second reconnect watchdog only refreshes local discovery and invitations. At 14 seconds it rebuilds Bonjour and reports the result of a read-only `hostapd_cli ping`. It never selects or disconnects Wi-Fi clients. Artwork reception is limited to four concurrent transfers and 2 MiB in total per link. Transfers expire after 15 seconds without data progress.
+The 5/14/26-second reconnect watchdog only refreshes local discovery and invitations. At 14 seconds it rebuilds Bonjour and reports the result of a read-only `hostapd_cli ping`. It never selects or disconnects Wi-Fi clients.
+
+Artwork reception is limited to four concurrent transfers and 2 MiB in total per link. Transfers expire after 15 seconds without data progress. Stopping artwork updates cancels transfers and releases the JPEG. When the car requests artwork again, the bridge asks the phone for a fresh snapshot of the current track. Title or artist corrections with the same nonzero track ID preserve the other metadata and artwork.

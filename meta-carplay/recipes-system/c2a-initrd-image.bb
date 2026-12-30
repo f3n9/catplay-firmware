@@ -6,8 +6,9 @@ inherit c2a-image-initrd
 
 # On Mini Ultra the FIT's EROFS (not the writable system image) is mounted at /.
 # Stamp after all rootfs post-processing, including stripping and optional UPX.
+# image.bbclass tracks this hook's getVar calls and appends unordered IMAGE_TYPEDEP
+# names to do_image[vardeps] without a leading space. Leave that flag to OE.
 IMAGE_PREPROCESS_COMMAND:prepend = "${@'catplay_stamp_release ' if d.getVar('CATPLAY_RELEASE') and d.getVar('MACHINE') == 'ak3918av130-aic8800d80' else ''}"
-do_image[vardeps] += "CATPLAY_RELEASE CATPLAY_FIRMWARE_SHA CATPLAY_BASE_SHA CATPLAY_BUILD_UTC"
 
 python catplay_stamp_release() {
     import hashlib
