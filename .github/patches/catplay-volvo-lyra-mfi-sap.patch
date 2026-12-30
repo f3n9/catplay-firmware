@@ -1,4 +1,4 @@
-From d42de9acd8d8ae4abef842e429323547961dd78d Mon Sep 17 00:00:00 2001
+From 3a3fa1f6a605077b680d76e8ceddb1dec337424e Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
 Date: Tue, 29 Dec 2026 11:49:56 +0800
 Subject: [PATCH] carplay: support Volvo Lyra MFi-SAP, dynamic viewAreas, iAP2
@@ -44,9 +44,9 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  .../src/screen/tx/screen_tx_proxy.rs          |  90 ++
  .../catplay_carplay/tests/plist_dispatch.rs   |  31 +
  carplay/catplay_carplay/tests/transmitter.rs  |  96 +++
- catplay_carplay_rx_gadget/src/iap2_session.rs | 252 ++++--
+ catplay_carplay_rx_gadget/src/iap2_session.rs | 256 ++++--
  .../src/server_wireless.rs                    | 509 +++++++++--
- .../src/carplay_client_session.rs             | 263 ++----
+ .../src/carplay_client_session.rs             | 262 ++----
  catplay_carplay_tx_gadget/src/client.rs       | 345 +++++++-
  catplay_carplay_tx_gadget/src/iap2_bridge.rs  | 812 ++++++++++++++++++
  catplay_carplay_tx_gadget/src/lib.rs          |   3 +
@@ -66,7 +66,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  core/catplay_tracing/src/logger.rs            | 127 ++-
  .../src/carplay_phone_gadget.rs               |  33 +-
  .../src/carplay_phone_gadget_tests.rs         |  52 ++
- 60 files changed, 4207 insertions(+), 696 deletions(-)
+ 60 files changed, 4208 insertions(+), 698 deletions(-)
  create mode 100644 catplay_carplay_tx_gadget/src/iap2_bridge.rs
  create mode 100644 core/catplay_hap/src/chacha/asm/chacha/arm.rs
 
@@ -3388,7 +3388,7 @@ index ae0d225..873bdb6 100644
 +    assert!(matches!(transmitter.raw_streams().cipher, AirPlayStreamEncryption::None));
 +}
 diff --git a/catplay_carplay_rx_gadget/src/iap2_session.rs b/catplay_carplay_rx_gadget/src/iap2_session.rs
-index ac1d9de..8addc9d 100644
+index ac1d9de..7a1012d 100644
 --- a/catplay_carplay_rx_gadget/src/iap2_session.rs
 +++ b/catplay_carplay_rx_gadget/src/iap2_session.rs
 @@ -1,4 +1,4 @@
@@ -3457,6 +3457,23 @@ index ac1d9de..8addc9d 100644
  }
  
  pub enum CarPlayServerSessionEventRx {
+@@ -162,14 +179,14 @@ impl CarPlayServerSession {
+         match ev {
+             CarPlayServerSessionEventRx::FeedGpsGprmc(packet) => {
+                 if self.gps_sub {
+-                    _handle.send(&packet);
++                    let _ = _handle.send(&packet);
+                 } else {
+                     warn!("Ignoring GPRMC because GPS sub is inactive");
+                 }
+             }
+             CarPlayServerSessionEventRx::FeedGpsNmea(packet) => {
+                 if self.gps_sub {
+-                    _handle.send(&packet);
++                    let _ = _handle.send(&packet);
+                 } else {
+                     warn!("Ignoring NMEA because GPS sub is inactive");
+                 }
 @@ -178,26 +195,29 @@ impl CarPlayServerSession {
      }
  
@@ -4449,7 +4466,7 @@ index 7e3b26c..6f4eda5 100644
      }
  }
 diff --git a/catplay_carplay_tx_gadget/src/carplay_client_session.rs b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
-index 2c748d1..2671a6d 100644
+index 2c748d1..bdcb1c8 100644
 --- a/catplay_carplay_tx_gadget/src/carplay_client_session.rs
 +++ b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
 @@ -1,9 +1,8 @@
@@ -4483,15 +4500,14 @@ index 2c748d1..2671a6d 100644
  }
  
  fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>> {
-@@ -33,8 +35,15 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
+@@ -33,8 +35,14 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
  }
  
  impl CarPlayClientSession {
 +    pub fn new(bridge: Option<Arc<CarIap2Bridge>>) -> Self {
-+        Self {
-+            bridge,
-+            ..Self::default()
-+        }
++        let mut session = Self::default();
++        session.bridge = bridge;
++        session
 +    }
 +
      pub fn send(&mut self, packet: &dyn AsCsmPacket, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
@@ -4500,7 +4516,7 @@ index 2c748d1..2671a6d 100644
              "<- Outgoing packet @ {:?}: {:?}",
              Instant::now() - self.start.unwrap(),
              packet.as_csm()
-@@ -44,131 +53,10 @@ impl CarPlayClientSession {
+@@ -44,131 +52,10 @@ impl CarPlayClientSession {
      }
  
      fn send_legacy(handle: &CsmClientHandleRef, outgoing: Outgoing) -> CsmSessionResult<()> {
@@ -4633,7 +4649,7 @@ index 2c748d1..2671a6d 100644
      async fn handle_legacy_message(
          &mut self,
          message: LingoMessage,
-@@ -183,7 +71,7 @@ impl CarPlayClientSession {
+@@ -183,7 +70,7 @@ impl CarPlayClientSession {
              });
              Self::send_legacy(handle, Outgoing::new(message, intent))
          };
@@ -4642,7 +4658,7 @@ index 2c748d1..2671a6d 100644
  
          if message.cast::<general::StartIDPS>().is_some() {
              reply(
-@@ -697,6 +585,7 @@ impl CsmSession for CarPlayClientSession {
+@@ -697,6 +584,7 @@ impl CsmSession for CarPlayClientSession {
          if self.start.is_none() {
              self.start.replace(Instant::now());
          }
@@ -4650,7 +4666,7 @@ index 2c748d1..2671a6d 100644
  
          if !_handle.is_downgrade() {
              self.send(&StartIdentification::default(), &_handle)?;
-@@ -708,7 +597,10 @@ impl CsmSession for CarPlayClientSession {
+@@ -708,7 +596,10 @@ impl CsmSession for CarPlayClientSession {
          if self.start.is_none() {
              self.start.replace(Instant::now());
          }
@@ -4662,7 +4678,7 @@ index 2c748d1..2671a6d 100644
  
          if let Some(id) = IdentificationInformation::cast(&packet) {
              if id.wants_tx(CarPlayStartSession::PACKET_ID) {
-@@ -729,6 +621,9 @@ impl CsmSession for CarPlayClientSession {
+@@ -729,6 +620,9 @@ impl CsmSession for CarPlayClientSession {
  
              self.rejected_start_session = false;
              self.id = id.clone();
@@ -4672,7 +4688,7 @@ index 2c748d1..2671a6d 100644
              self.send(&IdentificationAccepted::default(), &_handle)?;
              self.send(&RequestAuthenticationCertificate::default(), &_handle)?;
  
-@@ -773,9 +668,14 @@ impl CsmSession for CarPlayClientSession {
+@@ -773,9 +667,14 @@ impl CsmSession for CarPlayClientSession {
                  )?;
              }
              if self.id.wants_rx(DeviceInformationUpdate::PACKET_ID) {
@@ -4688,7 +4704,7 @@ index 2c748d1..2671a6d 100644
                      },
                      &_handle,
                  )?;
-@@ -795,46 +695,9 @@ impl CsmSession for CarPlayClientSession {
+@@ -795,46 +694,9 @@ impl CsmSession for CarPlayClientSession {
                  )?;
              }
  
@@ -4702,9 +4718,7 @@ index 2c748d1..2671a6d 100644
 -                //     },
 -                //     &_handle,
 -                // )?;
-+            if let Some(bridge) = self.bridge.as_ref() {
-+                bridge.on_car_authenticated(&_handle, &self.id);
-             }
+-            }
 -
 -            // iPhone does this GPS probe, but:
 -            // - it's probably irrelevant for compatibility
@@ -4724,7 +4738,9 @@ index 2c748d1..2671a6d 100644
 -                    &_handle,
 -                )?;
 -                self.send(&StopLocationInformation {}, &_handle)?;
--            }
++            if let Some(bridge) = self.bridge.as_ref() {
++                bridge.on_car_authenticated(&_handle, &self.id);
+             }
 -            /*
 -                       NowPlayingUpdate { media_item: Some(MediaItem { persistent_id: None, title: None, media_type: [], rating: None, playback_duration_in_ms: None, album_persistent_id: None, album_title: None, album_track_number: None, album_track_count: None, album_disc_number: None, album_disc_count: None, artist_persistent_id: None, artist: None, album_artist_persistent_id: None, album_artist: None, genre_persistent_id: None, genre: None, composer_persistent_id: None, composer: None, is_part_of_compilation: None, is_like_supported: None, is_ban_supported: None, is_liked: None, is_banned: None, is_resident_on_device: None, artwork_file_transfer_id: Some(129), chapter_count: None }), playback_attributes: None }
 -            */
@@ -4737,7 +4753,7 @@ index 2c748d1..2671a6d 100644
          };
  
          if let Some(awci) = packet.cast::<AccessoryWiFiConfigurationInformation>() {
-@@ -842,8 +705,58 @@ impl CsmSession for CarPlayClientSession {
+@@ -842,8 +704,58 @@ impl CsmSession for CarPlayClientSession {
          }
  
          if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
@@ -4798,7 +4814,7 @@ index 2c748d1..2671a6d 100644
          }
  
          if let Some(request) = packet.cast::<StartBluetoothConnectionUpdates>() {
-@@ -968,6 +881,14 @@ impl CsmSession for CarPlayClientSession {
+@@ -968,6 +880,14 @@ impl CsmSession for CarPlayClientSession {
      }
  }
  
@@ -5339,7 +5355,7 @@ index 9316a03..1fb93a8 100644
 +}
 diff --git a/catplay_carplay_tx_gadget/src/iap2_bridge.rs b/catplay_carplay_tx_gadget/src/iap2_bridge.rs
 new file mode 100644
-index 0000000..f63e3d8
+index 0000000..859e56c
 --- /dev/null
 +++ b/catplay_carplay_tx_gadget/src/iap2_bridge.rs
 @@ -0,0 +1,812 @@
@@ -5404,7 +5420,7 @@ index 0000000..f63e3d8
 +        guard.car_id.as_ref().and_then(|id| {
 +            id.vehicle_information_component
 +                .as_ref()
-+                .and_then(|v| v.display_name.clone())
++                .and_then(|v| (!v.display_name.is_empty()).then(|| v.display_name.clone()))
 +                .or_else(|| (!id.name.is_empty()).then(|| id.name.clone()))
 +        })
 +    }
