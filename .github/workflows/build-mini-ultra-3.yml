@@ -9,7 +9,7 @@ on:
         default: "e1cf6b04bc2ffba7033274e017ecca68106352ae"
         type: string
       verify_only:
-        description: "Only verify patch & run Rust unit tests (skip Yocto firmware build)"
+        description: "Only verify patch, USB HID objects & Rust tests (skip Yocto firmware build)"
         required: false
         default: false
         type: boolean
@@ -49,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev libusb-1.0-0-dev libdbus-1-dev \
+            build-essential pkg-config linux-headers-generic libssl-dev libusb-1.0-0-dev libdbus-1-dev \
             gcc-arm-linux-gnueabi libc6-dev-armel-cross qemu-user
 
       - uses: dtolnay/rust-toolchain@stable
@@ -69,6 +69,13 @@ jobs:
           test "$(git -C "$RUNNER_TEMP/catplay" rev-parse HEAD^)" = "$CATPLAY_BASE_SHA"
           git -C "$RUNNER_TEMP/catplay" diff --check HEAD^ HEAD
 
+      - name: Compile USB HID objects against host headers (no module loading)
+        run: |
+          kdir=$(find /usr/src -maxdepth 1 -type d -name 'linux-headers-*-generic' | sort -V | head -n1)
+          test -f "$kdir/Makefile"
+          make -C "$kdir" M="$RUNNER_TEMP/catplay/usb/catplay_iap2_usb_host/g_iphone" \
+            gadget/iphone_hid.o iap2_hid/iap2_hid.o
+
       - name: Run unit tests, QEMU ARM926 ChaCha20/Poly1305 asm tests & full c2a typecheck
         run: |
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_hap --test chacha20 --test poly1305 --test cipher_test
@@ -86,8 +93,7 @@ jobs:
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_link -p catplay_iap2_client --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_bonjour --lib -- raw::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --lib -- --skip clock::media_pll::tests::test_drift_effect
-          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test plist_dispatch
-          cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test transmitter
+          cargo test --locked --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test plist_dispatch --test transmitter
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_usb_host --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_rx_gadget --lib
           cargo check --locked --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_rx_gadget --features usb
