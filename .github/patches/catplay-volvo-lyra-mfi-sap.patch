@@ -1,12 +1,12 @@
-From 6f4a27ceb34dccdfef5fa7d59ed31e7c4377145d Mon Sep 17 00:00:00 2001
+From eadbaafb3282edf96b63e634686257bf255263bb Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
-Date: Thu, 31 Dec 2026 10:48:53 +0800
+Date: Thu, 31 Dec 2026 11:23:28 +0800
 Subject: [PATCH] carplay: stabilize Volvo Lyra sessions, wireless recovery and
  iAP2 artwork (V2.5)
 
 Keep V2.4 dual displays, HUD, MFi-SAP and ARM926 optimizations. Scope phone state to the accepted session, recover discovery without disconnecting stations, bound file transfers and redact bridge diagnostics.
 
-Separate Bluetooth handoff from tunneled iAP2, preserve RTSP results and retry without the tunnel after repeated cluster-only startup failures. Refresh USB status without aborting slow role switches.
+Separate Bluetooth handoff from tunneled iAP2, preserve RTSP results and retry without the tunnel after repeated cluster-only startup failures. Refresh USB status without aborting slow role switches and acknowledge iAP1 SetAvailableCurrent on its original transaction.
 
 Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
 ---
@@ -56,7 +56,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  carplay/catplay_carplay/tests/transmitter.rs  |  399 ++++++
  catplay_carplay_rx_gadget/src/iap2_session.rs |  595 ++++++---
  .../src/server_wireless.rs                    |  499 ++++++--
- .../src/carplay_client_session.rs             |  292 ++---
+ .../src/carplay_client_session.rs             |  381 +++---
  catplay_carplay_tx_gadget/src/client.rs       |  336 ++++-
  catplay_carplay_tx_gadget/src/iap2_bridge.rs  | 1132 +++++++++++++++++
  catplay_carplay_tx_gadget/src/lib.rs          |    3 +
@@ -79,7 +79,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  .../src/carplay_phone_gadget.rs               |   43 +-
  .../src/carplay_phone_gadget_tests.rs         |   66 +-
  usb/catplay_iap2_usb_host/src/phone_gadget.rs |    4 +
- 69 files changed, 5902 insertions(+), 1235 deletions(-)
+ 69 files changed, 5987 insertions(+), 1239 deletions(-)
  create mode 100644 catplay_carplay_tx_gadget/src/iap2_bridge.rs
  create mode 100644 core/catplay_hap/src/chacha/asm/chacha/arm.rs
 
@@ -6370,10 +6370,10 @@ index 7e3b26c..1aea948 100644
 +    }
 +}
 diff --git a/catplay_carplay_tx_gadget/src/carplay_client_session.rs b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
-index 2c748d1..c25c0df 100644
+index 2c748d1..15000b1 100644
 --- a/catplay_carplay_tx_gadget/src/carplay_client_session.rs
 +++ b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
-@@ -1,26 +1,27 @@
+@@ -1,26 +1,28 @@
 -use std::time::Instant;
 +use std::sync::Arc;
 
@@ -6402,12 +6402,13 @@ index 2c748d1..c25c0df 100644
      rejected_start_session: bool,
 -    start: Option<Instant>,
 -    artwork_tx: Option<u8>,
++    logged_current_ack: bool,
 +    handle: Option<CsmClientHandleRef>,
 +    bridge: Option<Arc<CarIap2Bridge>>,
  }
 
  fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>> {
-@@ -33,142 +34,20 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
+@@ -33,142 +35,20 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
  }
 
  impl CarPlayClientSession {
@@ -6556,18 +6557,42 @@ index 2c748d1..c25c0df 100644
      async fn handle_legacy_message(
          &mut self,
          message: LingoMessage,
-@@ -183,9 +62,9 @@ impl CarPlayClientSession {
+@@ -183,20 +63,29 @@ impl CarPlayClientSession {
              });
              Self::send_legacy(handle, Outgoing::new(message, intent))
          };
 -        warn!("iAP1 RX: {message:?} transaction_id={transaction_id:?}");
-
-         if message.cast::<general::StartIDPS>().is_some() {
-+            log::info!("USB iAP1 identification started");
+-
+-        if message.cast::<general::StartIDPS>().is_some() {
++        let ack = |command: u16| {
              reply(
                  general::LingoMessage::IPodAck(general::IPodAck {
                      command_result: general::IPodAckCommandResult::OK,
-@@ -694,9 +573,7 @@ impl CsmSession for CarPlayClientSession {
+-                    acked_command_id: general::StartIDPS::META.command as u8,
++                    acked_command_id: command as u8,
+                     maximum_pending_wait: None,
+                     session_id: None,
+                     num_bytes_dropped: None,
+                 })
+                 .into(),
+                 &handle,
+-            )?;
++            )
++        };
++
++        if message.cast::<general::StartIDPS>().is_some() {
++            log::info!("USB iAP1 identification started");
++            ack(general::StartIDPS::META.command)?;
++        } else if message.cast::<general::SetAvailableCurrent>().is_some() {
++            ack(general::SetAvailableCurrent::META.command)?;
++            if !self.logged_current_ack {
++                log::info!("USB iAP1 SetAvailableCurrent ACK queued");
++                self.logged_current_ack = true;
++            }
+         } else if message
+             .cast::<general::RequestTransportMaxPayloadSize>()
+             .is_some()
+@@ -694,9 +583,7 @@ impl CsmSession for CarPlayClientSession {
      }
 
      async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
@@ -6578,7 +6603,7 @@ index 2c748d1..c25c0df 100644
 
          if !_handle.is_downgrade() {
              self.send(&StartIdentification::default(), &_handle)?;
-@@ -704,11 +581,21 @@ impl CsmSession for CarPlayClientSession {
+@@ -704,11 +591,21 @@ impl CsmSession for CarPlayClientSession {
          Ok(())
      }
 
@@ -6603,7 +6628,7 @@ index 2c748d1..c25c0df 100644
 
          if let Some(id) = IdentificationInformation::cast(&packet) {
              if id.wants_tx(CarPlayStartSession::PACKET_ID) {
-@@ -729,6 +616,9 @@ impl CsmSession for CarPlayClientSession {
+@@ -729,6 +626,9 @@ impl CsmSession for CarPlayClientSession {
 
              self.rejected_start_session = false;
              self.id = id.clone();
@@ -6613,7 +6638,7 @@ index 2c748d1..c25c0df 100644
              self.send(&IdentificationAccepted::default(), &_handle)?;
              self.send(&RequestAuthenticationCertificate::default(), &_handle)?;
 
-@@ -773,9 +663,14 @@ impl CsmSession for CarPlayClientSession {
+@@ -773,9 +673,14 @@ impl CsmSession for CarPlayClientSession {
                  )?;
              }
              if self.id.wants_rx(DeviceInformationUpdate::PACKET_ID) {
@@ -6629,7 +6654,7 @@ index 2c748d1..c25c0df 100644
                      },
                      &_handle,
                  )?;
-@@ -795,55 +690,63 @@ impl CsmSession for CarPlayClientSession {
+@@ -795,55 +700,63 @@ impl CsmSession for CarPlayClientSession {
                  )?;
              }
 
@@ -6736,7 +6761,7 @@ index 2c748d1..c25c0df 100644
          }
 
          if let Some(request) = packet.cast::<StartBluetoothConnectionUpdates>() {
-@@ -959,15 +862,23 @@ impl CsmSession for CarPlayClientSession {
+@@ -959,15 +872,23 @@ impl CsmSession for CarPlayClientSession {
              )?;
          }
 
@@ -6762,7 +6787,7 @@ index 2c748d1..c25c0df 100644
  #[cfg(test)]
  mod legacy_tests {
      use super::*;
-@@ -1088,7 +999,12 @@ mod legacy_tests {
+@@ -1088,7 +1009,12 @@ mod legacy_tests {
          fn send_file_reserve(&self) -> Option<u8> {
              None
          }
@@ -6776,6 +6801,84 @@ index 2c748d1..c25c0df 100644
      }
 
      fn identify(session: &mut CarPlayClientSession, handle: &Arc<Handle>, tx: &[u16], rx: &[u16]) -> CsmSessionResult<()> {
+@@ -1346,6 +1272,77 @@ mod legacy_tests {
+         assert_eq!(*handle.csm_count.lock().unwrap(), 1);
+     }
+
++    #[tokio::test]
++    async fn set_available_current_replies_once_per_valid_frame() {
++        use catplay_iap2_client::{CsmClient, tokio::AsyncClient};
++        use catplay_util::{EventReconciler, EventSleeper};
++        use futures::FutureExt;
++
++        let (mut client, mut drain) = AsyncClient::new(true, CsmRemote::usb_gadget(), Box::new(CarPlayClientSession::default()));
++        client.reconcile().await.unwrap();
++        let mut replies = Vec::new();
++        let current = &[0x55, 6, 0, 0x54, 0, 11, 8, 0x34, 0x5f];
++        let requests: &[&[u8]] = &[
++            &[0x55, 3, 0, 0x54, 8, 0xa1], // Truncated current, valid checksum.
++            &[0x55, 4, 0, 0x54, 8, 0x34, 0x6c],
++            &[0x55, 4, 0, 0x38, 0, 1, 0xc3], // StartIDPS enables transaction IDs.
++            current,
++            current,
++        ];
++        for request in requests {
++            client.read_frame_buf(request);
++            while let Some(Some(_)) = client.sleep().now_or_never() {
++                client.reconcile().await.unwrap();
++                if let Some(Some(_)) = drain.sleep().now_or_never() {
++                    replies.push(drain.take().unwrap().into_inner());
++                }
++            }
++        }
++        let ack = vec![0x55, 6, 0, 2, 0, 11, 0, 0x54, 0x99];
++        assert_eq!(
++            replies,
++            [
++                vec![0x55, 4, 0, 2, 0, 0x54, 0xa6],
++                vec![0x55, 6, 0, 2, 0, 1, 0, 0x38, 0xbf],
++                ack.clone(),
++                ack
++            ]
++        );
++        assert_eq!(client.handle().pending_lingo_transaction_count(), Some(0));
++    }
++
++    #[test]
++    fn set_available_current_preserves_pending_audio_and_propagates_send_errors() {
++        let handle = Handle::new(true);
++        let mut session = CarPlayClientSession::default();
++        handle
++            .send_lingo(Outgoing::new(
++                audio::LingoMessage::GetAccessorySampleRateCaps(audio::GetAccessorySampleRateCaps {}),
++                TransactionIntent::Existing {
++                    id: 11,
++                    start_transaction: true,
++                },
++            ))
++            .unwrap();
++        let current = general::LingoMessage::SetAvailableCurrent(general::SetAvailableCurrent { current_limit: 2100 });
++        let audio = audio::GetAccessorySampleRateCaps::KEY;
++        futures::executor::block_on(session.on_legacy_message(current.clone().into(), Some(11), Some(audio), handle.clone())).unwrap();
++        assert_eq!(
++            handle
++                .lingo_link
++                .lock()
++                .unwrap()
++                .transactions()
++                .pending_command(11),
++            Some(audio)
++        );
++
++        // The sender rejects a missing transaction ID once IDs have been enabled.
++        let error = futures::executor::block_on(session.on_legacy_message(current.into(), None, None, handle.clone())).unwrap_err();
++        assert!(matches!(error, CsmSessionError::LingoTransaction(_)));
++        assert_eq!(*handle.sent_ids.lock().unwrap(), [Some(11), Some(11)]);
++    }
++
+     #[test]
+     fn authentication_challenge_size_matches_mfi_certificate_generation() {
+         for (certificate_len, challenge_len) in [(1, 20), (606, 20), (607, 32), (609, 32), (610, 20), (1280, 20)] {
 diff --git a/catplay_carplay_tx_gadget/src/client.rs b/catplay_carplay_tx_gadget/src/client.rs
 index 9316a03..e810470 100644
 --- a/catplay_carplay_tx_gadget/src/client.rs
