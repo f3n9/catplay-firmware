@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       catplay_ref:
-        description: "CatPlay ref (must resolve to the pinned V2.5 baseline)"
+        description: "CatPlay ref (must resolve to the pinned V2.6 baseline)"
         required: true
         default: "e1cf6b04bc2ffba7033274e017ecca68106352ae"
         type: string
@@ -30,7 +30,7 @@ permissions:
 
 env:
   CATPLAY_BASE_SHA: e1cf6b04bc2ffba7033274e017ecca68106352ae
-  CATPLAY_RELEASE: V2.5
+  CATPLAY_RELEASE: V2.6
 
 jobs:
   verify-patch:
@@ -66,6 +66,8 @@ jobs:
           git -C "$RUNNER_TEMP/catplay" config user.name "CatPlay CI"
           git -C "$RUNNER_TEMP/catplay" config user.email "noreply@github.com"
           git -C "$RUNNER_TEMP/catplay" am "$GITHUB_WORKSPACE/.github/patches/catplay-volvo-lyra-mfi-sap.patch"
+          test "$(git -C "$RUNNER_TEMP/catplay" rev-parse HEAD^)" = "$CATPLAY_BASE_SHA"
+          git -C "$RUNNER_TEMP/catplay" diff --check HEAD^ HEAD
 
       - name: Run unit tests, QEMU ARM926 ChaCha20/Poly1305 asm tests & full c2a typecheck
         run: |
@@ -80,6 +82,7 @@ jobs:
             --manifest-path "$GITHUB_WORKSPACE/meta-carplay/recipes-bsp/carlinkit-otalib/Cargo.toml" \
             --lib -- boot::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_tracing --lib
+          cargo test --locked --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_csm --test generated_iap2_test
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_link -p catplay_iap2_client --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_bonjour --lib -- raw::
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --lib -- --skip clock::media_pll::tests::test_drift_effect
@@ -87,9 +90,10 @@ jobs:
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay --test transmitter
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_iap2_usb_host --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_rx_gadget --lib
+          cargo check --locked --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_rx_gadget --features usb
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_carplay_tx_gadget --lib
           cargo test --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --lib --no-default-features --features ui -- proxy_rpc::
-          cargo check --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --no-default-features --features ui
+          cargo check --locked --manifest-path "$RUNNER_TEMP/catplay/Cargo.toml" -p catplay_c2a --no-default-features --features ui
           curl -fsSL https://mirrors.edge.kernel.org/yocto-sources/zlib-1.3.2.tar.gz | sha256sum | grep -q '^bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 '
           curl -fsSL https://ffmpeg.org/releases/ffmpeg-8.0.tar.gz | sha256sum | grep -q '^cce1136d38c389e6baaa452d6babc384cb2d3a9406ebe48c36a48f3ee115d8df '
 
