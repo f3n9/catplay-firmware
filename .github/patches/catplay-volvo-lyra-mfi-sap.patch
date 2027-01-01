@@ -1,6 +1,6 @@
-From 2d40585d43f13a016d954ce3e3270e4f7b68a120 Mon Sep 17 00:00:00 2001
+From fc03cbe19ae7b5ca072c2f7f339665be69233a34 Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
-Date: Fri, 1 Jan 2027 17:36:39 +0800
+Date: Fri, 1 Jan 2027 22:31:25 +0800
 Subject: [PATCH] carplay: isolate Volvo Lyra reconnects, displays and iAP2
  failures (V2.6)
 
@@ -16,11 +16,13 @@ Reply to USB UI mode queries in the original transaction and respect accessory r
 
 Accept a complete 4096-byte iAP2 frame plus the APTransportPackage header only on the type 130 receiver. Exercise artwork, elapsed time, track changes and media resets over both links. Answer legacy selection hierarchy resets and retain the last valid view area per display.
 
+Answer legacy audiobook speed requests. Match early artwork to its announcement and associate car-side file IDs with subscribed metadata. Browse for controllers before wired readiness without sending invitations, reassemble split mDNS replies and validate HTTP invitation responses.
+
 Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
 ---
  Cargo.toml                                    |   27 +
  .../src/csm_client_handle.rs                  |    6 +-
- async/catplay_iap2_client/src/csm_files.rs    |  103 +
+ async/catplay_iap2_client/src/csm_files.rs    |  111 ++
  async/catplay_iap2_client/src/csm_session.rs  |    4 +-
  .../src/csm_session_error.rs                  |   35 +
  .../src/tokio/async_client.rs                 |  403 +++-
@@ -33,19 +35,19 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  c2a/catplay_c2a/src/main_init.rs              |    3 +
  c2a/catplay_c2a/src/prod_gadget.rs            |  112 +-
  .../src/proxy_rpc/alt_screen_manager.rs       |   97 +-
- c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  |  799 ++++++--
+ c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  |  799 +++++++-
  .../proxy_rpc/car_to_iphone_command_task.rs   |   52 +-
  .../src/proxy_rpc/modes_arbiter.rs            |   27 +
  .../src/proxy_rpc/overlay_manager.rs          |  110 +-
  c2a/catplay_c2a/src/proxy_rpc/proxy_screen.rs |   42 +-
- c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    |  953 +++++++++-
+ c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    |  987 +++++++++-
  c2a/catplay_c2a/src/proxy_rpc/tx_adapter.rs   |  150 +-
  .../src/carplay_rx/receiver_api.rs            |   22 +-
- .../src/carplay_rx/sink/cp_inviter.rs         |   48 +-
+ .../src/carplay_rx/sink/cp_inviter.rs         |   90 +-
  .../src/carplay_rx/sink/iap_data.rs           |  219 +++
  .../src/carplay_rx/sink/mod.rs                |    1 +
  .../src/carplay_rx/sink/receiver.rs           |  565 +++++-
- .../src/carplay_rx/sink/server.rs             |   53 +-
+ .../src/carplay_rx/sink/server.rs             |   58 +-
  .../src/carplay_rx/sink/session_guard.rs      |   49 +
  .../src/carplay_rx/sink/session_handle.rs     |   37 +-
  .../catplay_carplay/src/carplay_tx/client.rs  |   29 +-
@@ -53,6 +55,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  .../src/carplay_tx/transmitter_api.rs         |    3 +
  .../src/carplay_tx/transmitter_proxy.rs       |   50 +-
  carplay/catplay_carplay/src/common/mod.rs     |   17 +-
+ .../src/ctrl/cp_ctrl_client.rs                |   65 +-
  .../src/ctrl/cp_ctrl_server.rs                |  263 ++-
  .../src/ctrl/cp_ctrl_session.rs               |    4 +-
  .../src/events/command_queue.rs               |   11 +-
@@ -78,15 +81,17 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  .../src/screen/tx/screen_tx_proxy.rs          |   90 +
  .../catplay_carplay/tests/plist_dispatch.rs   |   50 +
  carplay/catplay_carplay/tests/transmitter.rs  |  753 +++++++-
- catplay_carplay_rx_gadget/src/iap2_session.rs |  987 ++++++++--
+ catplay_carplay_rx_gadget/src/iap2_session.rs | 1262 +++++++++++--
  catplay_carplay_rx_gadget/src/server.rs       |    2 +-
- .../src/server_wireless.rs                    |  543 +++++-
- .../src/carplay_client_session.rs             |  983 +++++++---
+ .../src/server_wireless.rs                    |  574 +++++-
+ .../src/carplay_client_session.rs             | 1023 +++++++---
  catplay_carplay_tx_gadget/src/client.rs       |  342 +++-
- catplay_carplay_tx_gadget/src/iap2_bridge.rs  | 1660 +++++++++++++++++
+ catplay_carplay_tx_gadget/src/iap2_bridge.rs  | 1669 +++++++++++++++++
  catplay_carplay_tx_gadget/src/lib.rs          |    3 +
  core/catplay_bonjour/src/bonjour.rs           |    6 +
- core/catplay_bonjour/src/raw/mdns_backend.rs  |  115 +-
+ core/catplay_bonjour/src/handler_watch.rs     |   15 +-
+ .../catplay_bonjour/src/raw/mdns_announcer.rs |   29 +-
+ core/catplay_bonjour/src/raw/mdns_backend.rs  |  456 ++++-
  core/catplay_bonjour/src/raw/mdns_coder.rs    |   31 +
  core/catplay_csm/src/msg/iap2_ext.rs          |   33 +
  core/catplay_hap/src/aes/ctr_kernel.rs        |   12 +
@@ -105,11 +110,11 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  core/catplay_lingo/src/transaction_helper.rs  |    8 +
  core/catplay_tracing/src/logger.rs            |  127 +-
  .../g_iphone/gadget/iphone_hid.c              |   44 +-
- .../g_iphone/iap2_hid/iap2_hid.c              |   41 +-
+ .../g_iphone/iap2_hid/iap2_hid.c              |   49 +-
  .../src/carplay_phone_gadget.rs               |  194 +-
  .../src/carplay_phone_gadget_tests.rs         |  193 +-
  usb/catplay_iap2_usb_host/src/phone_gadget.rs |    4 +
- 91 files changed, 10368 insertions(+), 1648 deletions(-)
+ 94 files changed, 11185 insertions(+), 1733 deletions(-)
  create mode 100644 carplay/catplay_carplay/src/carplay_rx/sink/iap_data.rs
  create mode 100644 catplay_carplay_tx_gadget/src/iap2_bridge.rs
  create mode 100644 core/catplay_hap/src/chacha/asm/chacha/arm.rs
@@ -167,10 +172,10 @@ index 39cc12e..5a40251 100644
 
  pub type CsmClientHandleRef = Arc<dyn CsmClientHandle>;
 diff --git a/async/catplay_iap2_client/src/csm_files.rs b/async/catplay_iap2_client/src/csm_files.rs
-index 482d03c..d87bb1d 100644
+index 482d03c..eede15f 100644
 --- a/async/catplay_iap2_client/src/csm_files.rs
 +++ b/async/catplay_iap2_client/src/csm_files.rs
-@@ -1,3 +1,83 @@
+@@ -1,3 +1,91 @@
 +use std::time::{Duration, Instant};
 +
 +pub use catplay_iap2_link::files::MAX_INCOMING_BYTES;
@@ -200,6 +205,14 @@ index 482d03c..d87bb1d 100644
 +    pub fn begin(&mut self) -> Option<u64> {
 +        self.discard();
 +        (!self.disabled).then_some(self.ticket)
++    }
++
++    /// An unannounced transfer must not evict a JPEG waiting for the bridge.
++    pub fn begin_if_empty(&mut self) -> Option<u64> {
++        if self.data.is_some() {
++            return None;
++        }
++        self.begin()
 +    }
 +
 +    pub fn is_current(&self, ticket: u64) -> bool {
@@ -254,7 +267,7 @@ index 482d03c..d87bb1d 100644
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub enum CsmFileTransferEvent {
      Offer {
-@@ -11,5 +91,28 @@ pub enum CsmFileTransferEvent {
+@@ -11,5 +99,28 @@ pub enum CsmFileTransferEvent {
          file_type: u16,
          setup_data: Vec<u8>,
      },
@@ -3050,7 +3063,7 @@ index 75641e5..e78f803 100644
      }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
-index 5f91163..630fb98 100644
+index 5f91163..a79b06e 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 @@ -1,4 +1,7 @@
@@ -3298,7 +3311,7 @@ index 5f91163..630fb98 100644
      }
 
      async fn open_microphone(
-@@ -79,87 +242,779 @@ impl AirPlayReceiverSink for CarPlayRxSession {
+@@ -79,87 +242,813 @@ impl AirPlayReceiverSink for CarPlayRxSession {
          audio_type: AudioType,
          pcm_format: AudioStreamBasicDescription,
      ) -> RtspResult<AudioRecorderBox<i16>> {
@@ -3864,9 +3877,36 @@ index 5f91163..630fb98 100644
 +                subscribe_early,
 +            }),
 +        );
-+        let artwork = Arc::new((0..9200).map(|i| (i % 251) as u8).collect::<Vec<_>>());
++        let artwork = |track: u64| {
++            let image: &[u8] = match track {
++                1 => include_bytes!("../../../catplay_jpeg/tests/fixtures/gray.jpg"),
++                2 => include_bytes!("../../../catplay_jpeg/tests/fixtures/odd420.jpg"),
++                3 => include_bytes!("../../../catplay_fb/tests/fixtures/red.jpg"),
++                _ => panic!("unexpected track"),
++            };
++            // Insert a JPEG comment before EOI to force multiple full iAP2 records.
++            let mut bytes = image.strip_suffix(b"\xff\xd9").unwrap().to_vec();
++            bytes.extend_from_slice(b"\xff\xfe");
++            bytes.extend_from_slice(&9202u16.to_be_bytes());
++            bytes.resize(bytes.len() + 9200, b' ');
++            bytes.extend_from_slice(b"\xff\xd9");
++            Arc::new(bytes)
++        };
++        let metadata = |n: u64, file| NowPlayingUpdate {
++            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
++                media_item_title: Some(format!("track {n}")),
++                media_item_artist: Some(format!("artist {n}")),
++                media_item_persistent_identifier: Some(n),
++                media_item_artwork_file_transfer_identifier: file,
++                media_item_playback_duration_in_milliseconds: Some(60000),
++                ..Default::default()
++            }),
++            ..Default::default()
++        };
++        let mut after_setup = None;
 +        let mut announced = None;
 +        let mut track = 0;
++        let mut completed = 0;
 +        let mut progress = false;
 +        let mut shutdown = false;
 +        let mut wire = BytesMut::new();
@@ -3882,20 +3922,47 @@ index 5f91163..630fb98 100644
 +                Some(event) = received.next() => match event {
 +                    CarEvent::Artwork(id, data) => {
 +                        assert_eq!(announced.take(), Some(id));
-+                        assert_eq!(data, *artwork);
-+                        assert!(full_records >= 2);
-+                        phone.handle().send(&NowPlayingUpdate {
-+                            playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
-+                                playback_elapsed_time_in_milliseconds: Some(12345),
++                        completed += 1;
++                        assert_eq!(completed, track);
++                        assert_eq!(data, *artwork(track));
++                        assert!(full_records >= 2 * track as usize);
++                        if track == 1 {
++                            phone.handle().send(&NowPlayingUpdate {
++                                playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
++                                    playback_elapsed_time_in_milliseconds: Some(12345),
++                                    ..Default::default()
++                                }),
 +                                ..Default::default()
-+                            }),
-+                            ..Default::default()
-+                        }).unwrap();
++                            }).unwrap();
++                        } else if track == 2 {
++                            // The title arrives separately from the transfer identifier.
++                            let file = phone.handle().send_file_reserve().unwrap();
++                            phone.handle().send(&metadata(3, None)).unwrap();
++                            phone.handle().send(&NowPlayingUpdate {
++                                media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
++                                    media_item_artwork_file_transfer_identifier: Some(file),
++                                    ..Default::default()
++                                }),
++                                ..Default::default()
++                            }).unwrap();
++                            phone.handle().send_file(file, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], artwork(3)).unwrap();
++                        } else if reject_optional {
++                            phone.handle().send(&IdentificationRejected {
++                                wireless_car_play_transport_component: vec![CsmFlag::Yes],
++                                ..Default::default()
++                            }).unwrap();
++                        } else {
++                            wireless.shutdown().await;
++                            shutdown = true;
++                        }
 +                    }
 +                    CarEvent::Update(update) => {
 +                        if let Some(media) = update.media_item_attributes.as_ref() {
 +                            if let Some(file) = media.media_item_artwork_file_transfer_identifier {
-+                                assert_eq!(track, 1);
++                                assert_eq!(media.media_item_title, Some(format!("track {track}")));
++                                assert_eq!(media.media_item_artist, Some(format!("artist {track}")));
++                                assert_eq!(media.media_item_persistent_identifier, None);
++                                assert!(update.playback_attributes.is_none());
 +                                assert_eq!(announced.replace(file), None);
 +                                continue;
 +                            }
@@ -3918,33 +3985,14 @@ index 5f91163..630fb98 100644
 +                                assert_eq!(media.media_item_playback_duration_in_milliseconds, Some(60000));
 +                                assert_eq!(update.playback_attributes.as_ref().unwrap().playback_status, Some(PlaybackStatus::Playing));
 +                            }
-+                            if track == 3 {
-+                                if reject_optional {
-+                                    // Terminal auxiliary rejection, while the RTSP session stays alive.
-+                                    phone.handle().send(&IdentificationRejected {
-+                                        wireless_car_play_transport_component: vec![CsmFlag::Yes],
-+                                        ..Default::default()
-+                                    }).unwrap();
-+                                } else {
-+                                    wireless.shutdown().await;
-+                                    shutdown = true;
-+                                }
-+                            }
 +                        } else {
 +                            assert_eq!(track, 1);
 +                            assert_eq!(update.playback_attributes.as_ref().unwrap().playback_elapsed_time_in_milliseconds, Some(12345));
 +                            progress = true;
-+                            for n in 2..=3 {
-+                                phone.handle().send(&NowPlayingUpdate {
-+                                    media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
-+                                        media_item_title: Some(format!("track {n}")),
-+                                        media_item_artist: Some(format!("artist {n}")),
-+                                        media_item_persistent_identifier: Some(n),
-+                                        ..Default::default()
-+                                    }),
-+                                    ..Default::default()
-+                                }).unwrap();
-+                            }
++                            let file = phone.handle().send_file_reserve().unwrap();
++                            // Wait for the phone's file session to start before sending 0x5001.
++                            after_setup = Some(metadata(2, Some(file)));
++                            phone.handle().send_file(file, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], artwork(2)).unwrap();
 +                        }
 +                    }
 +                },
@@ -3958,21 +4006,14 @@ index 5f91163..630fb98 100644
 +                    play = None;
 +                    let file = phone.handle().send_file_reserve().unwrap();
 +                    phone.handle().send(&NowPlayingUpdate {
-+                        media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
-+                            media_item_title: Some("track 1".into()),
-+                            media_item_artist: Some("artist 1".into()),
-+                            media_item_persistent_identifier: Some(1),
-+                            media_item_artwork_file_transfer_identifier: Some(file),
-+                            media_item_playback_duration_in_milliseconds: Some(60000),
-+                            ..Default::default()
-+                        }),
 +                        playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
 +                            playback_status: Some(PlaybackStatus::Playing),
 +                            playback_elapsed_time_in_milliseconds: Some(0),
 +                            ..Default::default()
 +                        }),
++                        ..metadata(1, Some(file))
 +                    }).unwrap();
-+                    phone.handle().send_file(file, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], artwork.clone()).unwrap();
++                    phone.handle().send_file(file, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], artwork(1)).unwrap();
 +                }
 +                n = events.read_buf(&mut wire), if !shutdown => {
 +                    assert_ne!(n.unwrap(), 0);
@@ -4000,6 +4041,11 @@ index 5f91163..630fb98 100644
 +                    sealed.extend_from_slice(tag.as_ref());
 +                    if package.len() == 4128 {
 +                        full_records += 1;
++                        if let Some(update) = after_setup.take() {
++                            assert_eq!(track, 1);
++                            assert_eq!(completed, 1);
++                            phone.handle().send(&update).unwrap();
++                        }
 +                        stream.write_all(&sealed.split_to(2116)).await.unwrap();
 +                    }
 +                    stream.write_all(&sealed).await.unwrap();
@@ -4012,6 +4058,7 @@ index 5f91163..630fb98 100644
 +                _ = car.sleep() => {}
 +            }
 +        }
++        assert_eq!(completed, 3);
 +        assert_eq!(subscriptions.load(Ordering::SeqCst), 1);
 +        assert_eq!(offers.load(Ordering::SeqCst), 1 + usize::from(reject_optional));
 +        if !shutdown {
@@ -4427,18 +4474,20 @@ index 62f9225..b44296f 100644
 
  pub type AirPlayReceiverSinkBox = Box<dyn AirPlayReceiverSink>;
 diff --git a/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs b/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs
-index 1ef1f8e..e08c345 100644
+index 1ef1f8e..6153dec 100644
 --- a/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs
 +++ b/carplay/catplay_carplay/src/carplay_rx/sink/cp_inviter.rs
-@@ -1,7 +1,7 @@
+@@ -1,8 +1,8 @@
  use std::{io, time::Duration};
 
  use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType};
 -use catplay_util::{AbortOnDropHandle, sleep, spawn};
+-use log::debug;
 +use catplay_util::{AbortOnDropHandle, EventSleeper, notify::Notify, sleep, spawn};
- use log::debug;
++use log::{debug, info, warn};
  use macaddr::MacAddr6;
  use tokio::select;
+
 @@ -13,6 +13,7 @@ pub struct CarPlayInviter {
      _bonjour: Bonjour,
      _entry: BonjourEntryHandle,
@@ -4447,7 +4496,7 @@ index 1ef1f8e..e08c345 100644
      _task: AbortOnDropHandle<()>,
  }
 
-@@ -23,25 +24,40 @@ impl CarPlayInviter {
+@@ -23,68 +24,117 @@ impl CarPlayInviter {
      }
 
      pub fn with_bonjour(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle) -> Self {
@@ -4486,36 +4535,62 @@ index 1ef1f8e..e08c345 100644
 
          debug!("Watching for clients");
          let mut recv = bonjour.watch::<CarPlayCtrlBonjourEntry>();
-+        bonjour.query::<CarPlayCtrlBonjourEntry>();
++        let mut cold_retries = 0;
++        let mut invite_logs = 0;
 
-         // Possibly sleep here after watch is started to differentiate between 1 vs >1 phones on first iteration?
+-        // Possibly sleep here after watch is started to differentiate between 1 vs >1 phones on first iteration?
+-
+-        loop {
+-            let b = recv.borrow().clone();
++        'browse: loop {
++            let b = recv.borrow_and_update().clone();
+             // Forcefully select first phone for now
+-            let phone = b.iter().next();
++            let phone = b
++                .values()
++                .find(|candidate| !candidate.masked && !candidate.entry.meta.addrs.is_empty());
 
-@@ -56,28 +72,32 @@ impl CarPlayInviter {
+             if let Some(phone) = phone {
++                cold_retries = 0;
++                if invite_logs == 0 {
++                    info!("Controller discovery ready; starting invitation");
++                    invite_logs += 1;
++                }
+                 // For some reason, iPhone often loses or discards our initial Bonjour advertisement
+                 // and then invites get accepted but never result in any connections.
                  // This is easily reproducible if Wi-Fi connects before Bluetooth does,
                  // and restarting Wi-Fi on iPhone's side results in immediate connection...
 
 -                // To fix it, we force advertisement before inviting.
 +                // To fix it, force a DTIM-spaced advertisement burst before inviting.
-+                entry.reannounce();
-+                sleep(ANNOUNCE_BURST_GAP).await;
                  entry.reannounce();
++                sleep(ANNOUNCE_BURST_GAP).await;
++                entry.reannounce();
 +                sleep(DTIM_SETTLE_DELAY).await;
 
-                 let client = CarPlayCtrlClient::new(&phone.1.entry);
+-                let client = CarPlayCtrlClient::new(&phone.1.entry);
 -                let hostname = &phone.1.entry.meta.hostname;
 -
 -                // Note that id is guaranteed to be a Bluetooth ID of the phone
 -                let _id = &phone.1.entry.data.id;
++                let client = CarPlayCtrlClient::new(&phone.entry);
                  for i in 0..MAX_ATTEMPTS {
 -                    debug!("Inviting client(attempt {}/{}): {:?}", i + 1, MAX_ATTEMPTS, hostname);
 +                    debug!("Inviting client (attempt {}/{})", i + 1, MAX_ATTEMPTS);
                      select! {
                          result = client.connect(&mac_addr, TIMEOUT) => {
++                            if invite_logs < 6 {
++                                invite_logs += 1;
++                                match &result {
++                                    Ok(()) => info!("Controller invitation HTTP=200; awaiting RTSP"),
++                                    Err(err) => warn!("Controller invitation failed: {:?}", err.kind()),
++                                }
++                            }
                              match result {
 -                                Ok(_) => { debug!("Invite accepted by {}", hostname); break },
 -                                Err(err) => {
 -                                    debug!("Invite rejected by {}: {err:?}", hostname)
-+                                Ok(_) => { debug!("Invite accepted"); break },
++                                Ok(_) => break,
 +                                Err(_) => {
 +                                    debug!("Invite rejected");
 +                                    if i + 1 < MAX_ATTEMPTS {
@@ -4528,14 +4603,28 @@ index 1ef1f8e..e08c345 100644
 
                          Ok(_) = recv.changed() => {
                              debug!("Interrupting, because a change was detected");
-+                            break;
++                            continue 'browse;
                          }
                      }
                  }
-@@ -85,6 +105,10 @@ impl CarPlayInviter {
+             }
 
++            // Retry at 1s and 3s instead of waiting for the 5s periodic
++            // browse to race the first advertisement refresh.
++            let cold = phone.is_none() && cold_retries < 2;
++            let delay = if cold {
++                Duration::from_secs(1 << cold_retries)
++            } else {
++                RETRY_DELAY
++            };
              select! {
-                 _ = sleep(RETRY_DELAY) => {}
+-                _ = sleep(RETRY_DELAY) => {}
++                _ = sleep(delay) => {
++                    if cold {
++                        cold_retries += 1;
++                        bonjour.query::<CarPlayCtrlBonjourEntry>();
++                    }
++                }
 +                _ = kick.sleep() => {
 +                    debug!("Kicking CarPlayInviter immediately");
 +                    bonjour.query::<CarPlayCtrlBonjourEntry>();
@@ -5585,7 +5674,7 @@ index 97a52b4..8425278 100644
 +    rx.reconcile().await.unwrap();
 +}
 diff --git a/carplay/catplay_carplay/src/carplay_rx/sink/server.rs b/carplay/catplay_carplay/src/carplay_rx/sink/server.rs
-index ffe05c1..eefc709 100644
+index ffe05c1..4ac0b15 100644
 --- a/carplay/catplay_carplay/src/carplay_rx/sink/server.rs
 +++ b/carplay/catplay_carplay/src/carplay_rx/sink/server.rs
 @@ -1,10 +1,10 @@
@@ -5642,7 +5731,7 @@ index ffe05c1..eefc709 100644
      pub fn start_inviting(&mut self) -> bool {
          let Some(bonjour) = self.bonjour.as_ref() else {
              return false;
-@@ -114,14 +141,34 @@ impl AirPlayServer {
+@@ -114,14 +141,39 @@ impl AirPlayServer {
          true
      }
 
@@ -5654,10 +5743,15 @@ index ffe05c1..eefc709 100644
          self.inviter = None;
      }
 +
-+    pub fn kick_inviting(&mut self) {
++    /// Populate the backend's mDNS cache without creating a TCP inviter.
++    pub fn query_controllers(&self) {
 +        if let Some(bonjour) = self.bonjour.as_ref() {
 +            bonjour.query::<CarPlayCtrlBonjourEntry>();
 +        }
++    }
++
++    pub fn kick_inviting(&mut self) {
++        self.query_controllers();
 +        if let Some(entry) = self.bonjour_entry.as_ref() {
 +            entry.reannounce();
 +        }
@@ -6185,6 +6279,110 @@ index 6cec0e2..79f8dda 100644
 +pub const AIRPLAY_TX_IOS_VERSION: &str = "26.0.1";
 +pub const AIRPLAY_TX_IOS_MODEL: &str = "iPhone16,2";
  pub const AIRPLAY_TX_IOS_BOARD: &str = "D84AP";
+diff --git a/carplay/catplay_carplay/src/ctrl/cp_ctrl_client.rs b/carplay/catplay_carplay/src/ctrl/cp_ctrl_client.rs
+index 4d197ff..5c185b1 100644
+--- a/carplay/catplay_carplay/src/ctrl/cp_ctrl_client.rs
++++ b/carplay/catplay_carplay/src/ctrl/cp_ctrl_client.rs
+@@ -3,8 +3,8 @@ use std::{
+     time::{Duration, Instant},
+ };
+
++use bytes::BytesMut;
+ use catplay_bonjour::BonjourEntry;
+-use log::{debug, trace};
+ use macaddr::MacAddr6;
+ use tokio::{
+     io::{AsyncReadExt, AsyncWriteExt},
+@@ -12,7 +12,11 @@ use tokio::{
+     time::timeout_at,
+ };
+
+-use crate::ctrl::{AirPlayMacId, CarPlayCtrlBonjourEntry};
++use crate::{
++    ctrl::{AirPlayMacId, CarPlayCtrlBonjourEntry},
++    rtsp_frame::HttpStatus,
++    rtsp_transport::{RtspFrame, RtspFrameCodec},
++};
+
+ pub struct CarPlayCtrlClient {
+     entry: BonjourEntry<CarPlayCtrlBonjourEntry>,
+@@ -34,8 +38,6 @@ impl CarPlayCtrlClient {
+
+         let addrs = &self.entry.meta.addrs;
+         let port = self.entry.meta.port;
+-        debug!("Pinging carplay-ctrl at {addrs:?} to {server_mac_addr}");
+-
+         let deadline = Instant::now() + timeout;
+
+         let mut stream = timeout_at(deadline.into(), TcpStream::connect(&addrs[..]))
+@@ -51,21 +53,9 @@ impl CarPlayCtrlClient {
+             \r\n"
+         );
+
+-        trace!("carplay-ctrl > {}", request.replace("\r\n", "\n> "));
+-
+         timeout_at(deadline.into(), async move {
+             stream.write_all(request.as_bytes()).await?;
+-
+-            let mut buf = Vec::new();
+-            stream.read_to_end(&mut buf).await?;
+-
+-            let formatted = match String::from_utf8(buf) {
+-                Ok(text) => text,
+-                Err(e) => format!("{:?}", e.into_bytes()),
+-            };
+-
+-            trace!("carplay-ctrl < {formatted}");
+-            Ok(()) as Result<(), io::Error>
++            read_invite_response(stream).await
+         })
+         .await
+         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response timeout"))??;
+@@ -73,3 +63,44 @@ impl CarPlayCtrlClient {
+         Ok(())
+     }
+ }
++
++async fn read_invite_response(mut stream: impl tokio::io::AsyncRead + Unpin) -> io::Result<()> {
++    let mut buf = BytesMut::with_capacity(512);
++    let mut codec = RtspFrameCodec::default();
++    loop {
++        if stream.read_buf(&mut buf).await? == 0 {
++            return Err(io::ErrorKind::UnexpectedEof.into());
++        }
++        match codec.decode(&mut buf) {
++            Ok(None) => continue,
++            Ok(Some(RtspFrame::Response(response))) if matches!(response.proto.as_str(), "HTTP/1.0" | "HTTP/1.1") => {
++                return if response.status == HttpStatus::Ok {
++                    Ok(())
++                } else {
++                    Err(io::ErrorKind::ConnectionRefused.into())
++                };
++            }
++            _ => return Err(io::ErrorKind::InvalidData.into()),
++        }
++    }
++}
++
++#[tokio::test]
++async fn invitation_requires_an_http_reply_but_not_socket_close() {
++    let (mut tx, rx) = tokio::io::duplex(64);
++    tx.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
++    tokio::time::timeout(Duration::from_secs(1), read_invite_response(rx))
++        .await
++        .unwrap()
++        .unwrap();
++    for invalid in [
++        b"".as_slice(),
++        b"HTTP/1.1 200",
++        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx",
++        b"HTTP/unknown 200 OK\r\n\r\n",
++        b"HTTP/1.1 404 Not Found\r\n\r\n",
++        b"garbage\r\n\r\n",
++    ] {
++        assert!(read_invite_response(invalid).await.is_err());
++    }
++}
 diff --git a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs b/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
 index 0bbf3b7..ba63214 100644
 --- a/carplay/catplay_carplay/src/ctrl/cp_ctrl_server.rs
@@ -8528,12 +8726,13 @@ index ae0d225..67f7166 100644
 +    assert!(matches!(transmitter.raw_streams().cipher, AirPlayStreamEncryption::None));
 +}
 diff --git a/catplay_carplay_rx_gadget/src/iap2_session.rs b/catplay_carplay_rx_gadget/src/iap2_session.rs
-index ac1d9de..512399a 100644
+index ac1d9de..cb2558b 100644
 --- a/catplay_carplay_rx_gadget/src/iap2_session.rs
 +++ b/catplay_carplay_rx_gadget/src/iap2_session.rs
-@@ -1,10 +1,13 @@
+@@ -1,33 +1,62 @@
 -use std::{fmt, time::Instant};
 +use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
 
  use async_trait::async_trait;
 -use catplay_iap2_client::{CsmClientHandleRef, CsmFileTransferEvent, CsmSession, CsmSessionResult, tokio::ClientSessionHelper};
@@ -8548,7 +8747,25 @@ index ac1d9de..512399a 100644
  use macaddr::MacAddr6;
 
  use catplay_csm::{
-@@ -16,18 +19,26 @@ use catplay_csm::{
+     decoder::{CsmFlag, CsmPacketBox, CsmPacketId},
++    files::FileTransferSetupMetaType,
+     msg::*,
+ };
+
++struct EarlyArtwork {
++    id: u8,
++    ticket: u64,
++    offered: Instant,
++    complete: bool,
++}
++
++impl EarlyArtwork {
++    fn expired(&self) -> bool {
++        self.offered.elapsed() >= Duration::from_secs(2)
++    }
++}
++
+ /// A CSM session to connect with iPhone's iAP2 over USB, Bluetooth(Wi-Fi details advertisement only), or AirPlay RTSP transports.
  pub struct CarPlayServerSession {
      mfi: Option<MfiDeficeRef>,
      identity: CarPlaySessionIdentity,
@@ -8564,6 +8781,9 @@ index ac1d9de..512399a 100644
 -    cover_art_transfer_start: Option<Instant>,
 +    pending_art: Arc<Mutex<PendingFile>>,
 +    art_ticket: Option<u64>,
++    early_art: Option<EarlyArtwork>,
++    art_logs: u8,
++    track_number: u32,
 +    subscriptions_started: bool,
 +    identification_queued: bool,
 +    identification_accepted: bool,
@@ -8578,7 +8798,7 @@ index ac1d9de..512399a 100644
      events_rx: mpsc::UnboundedReceiver<CarPlayServerSessionEventRx>,
      events_tx: mpsc::UnboundedSender<CarPlayServerSessionEventTx>,
  }
-@@ -54,6 +65,8 @@ pub struct CarPlaySessionIdentity {
+@@ -54,6 +83,8 @@ pub struct CarPlaySessionIdentity {
 
      /// Whether current session will be USB or Bluetooth/AirPlay one; some operations are illegal depending on the mode and will kill the connection.
      pub is_usb_transport: bool,
@@ -8587,7 +8807,7 @@ index ac1d9de..512399a 100644
 
      pub has_gps: bool,
 
-@@ -78,6 +91,7 @@ impl Default for CarPlaySessionIdentity {
+@@ -78,6 +109,7 @@ impl Default for CarPlaySessionIdentity {
              wifi_is_wpa: true,
              wifi_channel: None,
              is_usb_transport: false,
@@ -8595,7 +8815,7 @@ index ac1d9de..512399a 100644
              has_gps: false,
              wants_now_playing: false,
          }
-@@ -86,24 +100,29 @@ impl Default for CarPlaySessionIdentity {
+@@ -86,24 +118,29 @@ impl Default for CarPlaySessionIdentity {
 
  #[allow(clippy::large_enum_variant)]
  pub enum CarPlayServerSessionEventTx {
@@ -8633,7 +8853,7 @@ index ac1d9de..512399a 100644
  }
 
  pub enum CarPlayServerSessionEventRx {
-@@ -113,102 +132,197 @@ pub enum CarPlayServerSessionEventRx {
+@@ -113,102 +150,253 @@ pub enum CarPlayServerSessionEventRx {
      FeedGpsNmea(LocationInformation),
  }
 
@@ -8642,8 +8862,26 @@ index ac1d9de..512399a 100644
 -    title: Option<String>,
 -    artists: Option<String>,
 -    album: Option<String>,
--}
--
++fn track_changed(old: &NowPlayingUpdateMediaItemAttributes, new: &NowPlayingUpdateMediaItemAttributes) -> bool {
++    if let Some((a, b)) = old
++        .media_item_persistent_identifier
++        .zip(new.media_item_persistent_identifier)
++        && a != 0
++        && b != 0
++    {
++        return a != b;
++    }
++    old.media_item_title
++        .as_ref()
++        .zip(new.media_item_title.as_ref())
++        .is_some_and(|(a, b)| a != b)
++        || old
++            .media_item_artist
++            .as_ref()
++            .zip(new.media_item_artist.as_ref())
++            .is_some_and(|(a, b)| a != b)
+ }
+
 -impl NowPlayingSummary {
 -    fn from_update(update: &NowPlayingUpdate) -> Self {
 -        let Some(media_item) = &update.media_item_attributes else {
@@ -8654,10 +8892,17 @@ index ac1d9de..512399a 100644
 -            title: media_item.media_item_title.clone(),
 -            artists: media_item.media_item_artist.clone(),
 -            album: media_item.media_item_album_title.clone(),
--        }
--    }
++impl CarPlayServerSession {
++    fn publish(&mut self, event: CarPlayServerSessionEventTx) {
++        if self.events_tx.unbounded_send(event).is_err() {
++            self.pending_art.lock().unwrap().set_enabled(false);
++            if self.identity.is_airplay_transport {
++                self.diagnostics.failure("iAP2 event delivery");
++            }
+         }
+     }
 -}
--
+
 -impl fmt::Display for NowPlayingSummary {
 -    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 -        let title = self.title.as_deref().filter(|s| !s.is_empty());
@@ -8673,39 +8918,31 @@ index ac1d9de..512399a 100644
 -            (None, Some(artists), None) => f.write_str(artists),
 -            (None, None, Some(album)) => f.write_str(album),
 -            (None, None, None) => f.write_str("<unknown>"),
--        }
-+fn track_changed(old: &NowPlayingUpdateMediaItemAttributes, new: &NowPlayingUpdateMediaItemAttributes) -> bool {
-+    if let Some((a, b)) = old
-+        .media_item_persistent_identifier
-+        .zip(new.media_item_persistent_identifier)
-+        && a != 0
-+        && b != 0
-+    {
-+        return a != b;
++    pub fn on_event(&mut self, ev: CarPlayServerSessionEventRx, _handle: CsmClientHandleRef) {
++        if !self.gps_sub {
++            return;
++        }
++        let result = match ev {
++            CarPlayServerSessionEventRx::FeedGpsGprmc(packet) => _handle.send(&packet),
++            CarPlayServerSessionEventRx::FeedGpsNmea(packet) => _handle.send(&packet),
++        };
++        if result.is_err() {
++            self.diagnostics.failure("GPS send");
+         }
      }
-+    old.media_item_title
-+        .as_ref()
-+        .zip(new.media_item_title.as_ref())
-+        .is_some_and(|(a, b)| a != b)
-+        || old
-+            .media_item_artist
-+            .as_ref()
-+            .zip(new.media_item_artist.as_ref())
-+            .is_some_and(|(a, b)| a != b)
- }
+-}
 
- impl CarPlayServerSession {
-     fn publish(&mut self, event: CarPlayServerSessionEventTx) {
+-impl CarPlayServerSession {
+-    fn publish(&mut self, event: CarPlayServerSessionEventTx) {
 -        let _ = self.events_tx.unbounded_send(event);
-+        if self.events_tx.unbounded_send(event).is_err() {
-+            self.pending_art.lock().unwrap().set_enabled(false);
-+            if self.identity.is_airplay_transport {
-+                self.diagnostics.failure("iAP2 event delivery");
-+            }
++    fn trace_art(&mut self, stage: &str) {
++        if self.identity.is_airplay_transport && self.art_logs < 48 {
++            self.art_logs += 1;
++            log::info!("Now Playing: phone track={} artwork={stage}", self.track_number);
 +        }
      }
 
-     pub fn on_event(&mut self, ev: CarPlayServerSessionEventRx, _handle: CsmClientHandleRef) {
+-    pub fn on_event(&mut self, ev: CarPlayServerSessionEventRx, _handle: CsmClientHandleRef) {
 -        match ev {
 -            CarPlayServerSessionEventRx::FeedGpsGprmc(packet) => {
 -                if self.gps_sub {
@@ -8720,16 +8957,17 @@ index ac1d9de..512399a 100644
 -                } else {
 -                    warn!("Ignoring NMEA because GPS sub is inactive");
 -                }
--            }
-+        if !self.gps_sub {
-+            return;
-+        }
-+        let result = match ev {
-+            CarPlayServerSessionEventRx::FeedGpsGprmc(packet) => _handle.send(&packet),
-+            CarPlayServerSessionEventRx::FeedGpsNmea(packet) => _handle.send(&packet),
-+        };
-+        if result.is_err() {
-+            self.diagnostics.failure("GPS send");
++    fn discard_early(&mut self, handle: &CsmClientHandleRef) {
++        if let Some(early) = self.early_art.take() {
++            let current = self
++                .pending_art
++                .lock()
++                .unwrap()
++                .cancel_if_current(early.ticket);
++            if current && !early.complete {
++                handle.cancel_file_rx(early.id);
+             }
++            self.trace_art("unmatched");
          }
      }
 
@@ -8751,33 +8989,55 @@ index ac1d9de..512399a 100644
 +            .zip(media)
 +            .is_some_and(|(old, new)| track_changed(old, new));
 +        let art = media.and_then(|m| m.media_item_artwork_file_transfer_identifier);
++        if changed {
++            self.track_number = self.track_number.saturating_add(1);
++        }
++        // FileTransfer and Control are independent sessions. Only the next
++        // matching announcement may claim an early, explicitly typed cover.
++        let mut matched = None;
++        if let Some(early) = &self.early_art {
++            if early.expired() || !self.pending_art.lock().unwrap().is_current(early.ticket) {
++                self.discard_early(handle);
++            } else if art == Some(early.id) {
++                matched = self.early_art.take();
++            } else if changed || art.is_some() {
++                self.discard_early(handle);
++            }
++        }
++        if changed || art.is_some() {
++            self.trace_art(if matched.is_some() {
++                "matched-early"
++            } else if art.is_some() {
++                "announced"
++            } else {
++                "no-id"
++            });
++        }
 +        let previous_art = self
 +            .now_playing
 +            .as_ref()
 +            .and_then(|np| np.media_item_attributes.as_ref())
 +            .and_then(|m| m.media_item_artwork_file_transfer_identifier);
-+        if changed || (art.is_some() && art != previous_art) {
++        if changed || matched.is_some() || (art.is_some() && art != previous_art) {
 +            if self.art_ticket.take().is_some()
 +                && let Some(old) = self.now_playing_next_cover_art
              {
 -                info!("Cover art invalidated; waiting for transfer ID {artwork_file_transfer_id}");
 -                self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
--
--                self.now_playing_next_cover_art
--                    .replace(artwork_file_transfer_id);
--                self.cover_art_transfer_start.replace(Instant::now());
 +                handle.cancel_file_rx(old);
-             }
-+            self.pending_art.lock().unwrap().discard();
++            }
++            if matched.is_none() {
++                self.pending_art.lock().unwrap().discard();
++            }
 +            self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated { track_changed: changed });
 +        }
 +        if changed || art.is_some() {
 +            self.now_playing_next_cover_art = art;
 +        }
 
--            let latest = self.now_playing.as_mut().unwrap();
--            latest.deep_merge(np);
--            debug!("Now playing: {latest:?}");
+-                self.now_playing_next_cover_art
+-                    .replace(artwork_file_transfer_id);
+-                self.cover_art_transfer_start.replace(Instant::now());
 +        let latest = self
 +            .now_playing
 +            .get_or_insert_with(NowPlayingUpdate::default);
@@ -8790,14 +9050,21 @@ index ac1d9de..512399a 100644
 +            self.publish(CarPlayServerSessionEventTx::NowPlaying { delta: np.clone(), merged });
 +        } else {
 +            self.publish(CarPlayServerSessionEventTx::NowPlayingMerged(merged));
-         }
++        }
++        if let Some(early) = matched {
++            if early.complete {
++                self.now_playing_next_cover_art = None;
++                self.trace_art("completed");
++                self.publish(CarPlayServerSessionEventTx::CoverArt(early.ticket));
++            } else {
++                self.art_ticket = Some(early.ticket);
+             }
++        }
 +    }
 
--        if let Some(now_playing) = &self.now_playing {
--            let summary = NowPlayingSummary::from_update(now_playing);
--            if summary != self.now_playing_summary {
--                info!("Now playing summary: {summary}");
--                self.now_playing_summary = summary;
+-            let latest = self.now_playing.as_mut().unwrap();
+-            latest.deep_merge(np);
+-            debug!("Now playing: {latest:?}");
 +    fn on_airplay_rejection(&mut self, rejection: &IdentificationRejected, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
 +        let tx = rejection
 +            .messages_sent_by_accessory
@@ -8849,7 +9116,7 @@ index ac1d9de..512399a 100644
 +                .all(|&id| self.id.wants_rx(id) && matches!(id, CallStateUpdate::PACKET_ID | DeviceInformationUpdate::PACKET_ID))
 +        {
 +            return Err(CsmSessionError::IdentificationRejected);
-+        }
+         }
 +        // A rejected call subscription disables that group. A rejected button
 +        // alone must not cost us call state or the other button.
 +        let no_calls = rx.contains(&CallStateUpdate::PACKET_ID)
@@ -8866,7 +9133,12 @@ index ac1d9de..512399a 100644
 +        log::info!("Wireless iAPChannel: revised identification queued, call_state={}", !no_calls);
 +        Ok(())
 +    }
-+
+
+-        if let Some(now_playing) = &self.now_playing {
+-            let summary = NowPlayingSummary::from_update(now_playing);
+-            if summary != self.now_playing_summary {
+-                info!("Now playing summary: {summary}");
+-                self.now_playing_summary = summary;
 +    fn start_subscriptions(&mut self, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
 +        // The phone may accept the message list before starting MFi auth.
 +        // A subscription sent in that gap can be ignored even with RTSP 200.
@@ -8908,7 +9180,7 @@ index ac1d9de..512399a 100644
      }
 
      pub fn new(
-@@ -218,6 +332,30 @@ impl CarPlayServerSession {
+@@ -218,6 +406,30 @@ impl CarPlayServerSession {
          Self,
          mpsc::UnboundedSender<CarPlayServerSessionEventRx>,
          mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>,
@@ -8939,7 +9211,7 @@ index ac1d9de..512399a 100644
      ) {
          let (events_tx0, events_rx0) = mpsc::unbounded();
          let (events_tx1, events_rx1) = mpsc::unbounded();
-@@ -225,17 +363,24 @@ impl CarPlayServerSession {
+@@ -225,17 +437,27 @@ impl CarPlayServerSession {
          (
              Self {
                  mfi,
@@ -8954,6 +9226,9 @@ index ac1d9de..512399a 100644
 -                cover_art_transfer_start: None,
 +                pending_art: Default::default(),
 +                art_ticket: None,
++                early_art: None,
++                art_logs: 0,
++                track_number: 1,
 +                subscriptions_started: false,
 +                identification_queued: false,
 +                identification_accepted: false,
@@ -8967,7 +9242,7 @@ index ac1d9de..512399a 100644
              },
              events_tx0,
              events_rx1,
-@@ -267,6 +412,9 @@ impl CarPlayServerSession {
+@@ -267,6 +489,9 @@ impl CarPlayServerSession {
              out
          }
 
@@ -8977,7 +9252,7 @@ index ac1d9de..512399a 100644
          let wants_tx = [
              (
                  true,
-@@ -276,16 +424,21 @@ impl CarPlayServerSession {
+@@ -276,16 +501,21 @@ impl CarPlayServerSession {
                      SetNowPlayingInformation::PACKET_ID,
                      StartCallStateUpdates::PACKET_ID,
                      StopCallStateUpdates::PACKET_ID,
@@ -9004,7 +9279,7 @@ index ac1d9de..512399a 100644
                  &[
                      StartPowerUpdates::PACKET_ID,
                      StopPowerUpdates::PACKET_ID,
-@@ -294,22 +447,16 @@ impl CarPlayServerSession {
+@@ -294,22 +524,16 @@ impl CarPlayServerSession {
              ),
              /* Illegal if Wi-Fi capability is not declared */
              (
@@ -9032,7 +9307,7 @@ index ac1d9de..512399a 100644
              /* Illegal if GPS is not declared */
              (
                  identity.has_gps,
-@@ -325,14 +472,18 @@ impl CarPlayServerSession {
+@@ -325,14 +549,18 @@ impl CarPlayServerSession {
              ),
              /* Illegal if Wi-Fi capability is not declared */
              (
@@ -9053,7 +9328,7 @@ index ac1d9de..512399a 100644
          id.maximum_current_drawn_from_device = 0u16;
          id.supported_language = vec!["en".into()];
          id.current_language = "en".into();
-@@ -358,29 +509,33 @@ impl CarPlayServerSession {
+@@ -358,29 +586,33 @@ impl CarPlayServerSession {
              });
          }
 
@@ -9106,7 +9381,7 @@ index ac1d9de..512399a 100644
              id.wireless_car_play_transport_component = vec![WirelessCarPlayTransportComponent {
                  transport_component_identifier: 2,
                  transport_component_name: "IAP2-Wireless".into(),
-@@ -394,6 +549,9 @@ impl CarPlayServerSession {
+@@ -394,6 +626,9 @@ impl CarPlayServerSession {
      }
 
      pub fn wifi(identity: &CarPlaySessionIdentity) -> Option<AccessoryWiFiConfigurationInformation> {
@@ -9116,14 +9391,84 @@ index ac1d9de..512399a 100644
          let wifi_ssid = identity.wifi_ssid.clone()?;
 
          Some(AccessoryWiFiConfigurationInformation {
-@@ -417,28 +575,41 @@ impl CsmSession for CarPlayServerSession {
+@@ -415,30 +650,115 @@ impl CsmSession for CarPlayServerSession {
+         Ok(())
+     }
 
-     async fn on_file_event(&mut self, id: u8, ev: CsmFileTransferEvent, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+-    async fn on_file_event(&mut self, id: u8, ev: CsmFileTransferEvent, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++    async fn on_file_event(&mut self, id: u8, ev: CsmFileTransferEvent, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
++        if let CsmFileTransferEvent::Offer { file_type, .. } = &ev
++            && self.identity.is_airplay_transport
++        {
++            let typed_artwork = *file_type == u16::from(FileTransferSetupMetaType::NowPlayingArtworkData);
++            // v1 has no file type and still requires a preceding 0x5001.
++            if *file_type != 0 && !typed_artwork {
++                handle.cancel_file_rx(id);
++                self.trace_art("wrong-type");
++                return Ok(());
++            }
++            if let Some(old) = &self.early_art
++                && (old.expired()
++                    || !self.pending_art.lock().unwrap().is_current(old.ticket)
++                    || old.complete && old.id == id
++                    || Some(id) == self.now_playing_next_cover_art)
++            {
++                self.discard_early(&handle);
++            }
++            if Some(id) != self.now_playing_next_cover_art {
++                let available = typed_artwork
++                    && self.subscriptions_started
++                    && self.identity.wants_now_playing
++                    && self.art_ticket.is_none()
++                    && self.early_art.is_none();
++                let ticket = if available {
++                    self.pending_art.lock().unwrap().begin_if_empty()
++                } else {
++                    None
++                };
++                if let Some(ticket) = ticket {
++                    self.early_art = Some(EarlyArtwork {
++                        id,
++                        ticket,
++                        offered: Instant::now(),
++                        complete: false,
++                    });
++                    self.trace_art("early-offer");
++                } else {
++                    handle.cancel_file_rx(id);
++                    self.trace_art("offer-refused");
++                }
++                return Ok(());
++            }
++        }
++        if let Some(early) = self.early_art.as_mut().filter(|a| a.id == id) {
++            match ev {
++                CsmFileTransferEvent::Completed { data, .. } => {
++                    early.complete = true;
++                    if early.expired()
++                        || !self
++                            .pending_art
++                            .lock()
++                            .unwrap()
++                            .complete(early.ticket, data)
++                    {
++                        self.discard_early(&handle);
++                    }
++                }
++                CsmFileTransferEvent::Cancelled => {
++                    self.pending_art
++                        .lock()
++                        .unwrap()
++                        .cancel_if_current(early.ticket);
++                    self.early_art = None;
++                    self.trace_art("early-cancelled");
++                }
++                _ => {}
++            }
++            return Ok(());
++        }
          if Some(id) != self.now_playing_next_cover_art {
 -            debug!("Ignored event for file transfer id {id}");
-+            if self.identity.is_airplay_transport && matches!(ev, CsmFileTransferEvent::Offer { .. }) {
-+                _handle.cancel_file_rx(id);
-+            }
              return Ok(());
          }
 
@@ -9136,7 +9481,10 @@ index ac1d9de..512399a 100644
 +            CsmFileTransferEvent::Offer { .. } => {
 +                self.art_ticket = self.pending_art.lock().unwrap().begin();
 +                if self.art_ticket.is_none() {
-+                    _handle.cancel_file_rx(id);
++                    self.trace_art("offer-refused");
++                    handle.cancel_file_rx(id);
++                } else {
++                    self.trace_art("offer");
 +                }
 +            }
 +            CsmFileTransferEvent::Completed { data, .. } => {
@@ -9144,6 +9492,7 @@ index ac1d9de..512399a 100644
 +                if let Some(ticket) = self.art_ticket.take()
 +                    && self.pending_art.lock().unwrap().complete(ticket, data)
 +                {
++                    self.trace_art("completed");
 +                    self.publish(CarPlayServerSessionEventTx::CoverArt(ticket));
 +                }
              }
@@ -9153,6 +9502,7 @@ index ac1d9de..512399a 100644
 +                // The next track can announce the same ID before the old Cancel
 +                // reaches this queue. Only a fresh Offer may create a new ticket.
 +                if let Some(ticket) = self.art_ticket.take() {
++                    self.trace_art("cancelled");
 +                    self.diagnostics.failure("artwork reception");
 +                    self.publish(CarPlayServerSessionEventTx::CoverArtFailure(ticket));
 +                }
@@ -9168,7 +9518,7 @@ index ac1d9de..512399a 100644
          // if let Some(_) = packet.cast::<IdentificationAccepted>() {
          //     _handle.send(&PowerSourceUpdate {
          //         available_current_for_device: Some(1000),
-@@ -447,36 +618,59 @@ impl CsmSession for CarPlayServerSession {
+@@ -447,36 +767,59 @@ impl CsmSession for CarPlayServerSession {
          // }
 
          if let Some(np) = packet.cast::<NowPlayingUpdate>() {
@@ -9192,16 +9542,16 @@ index ac1d9de..512399a 100644
 +            && self.id.wants_rx(CallStateUpdate::PACKET_ID)
 +        {
 +            self.publish(CarPlayServerSessionEventTx::CallState(call_state.clone()));
-+        }
-+
+         }
+
+-        if let Some(start_location) = packet.cast::<StartLocationInformation>() {
 +        if let Some(dev_info) = packet.cast::<DeviceInformationUpdate>()
 +            && self.id.wants_rx(DeviceInformationUpdate::PACKET_ID)
 +            && let Some(name) = dev_info.device_name.as_ref().filter(|n| !n.is_empty())
 +        {
 +            self.publish(CarPlayServerSessionEventTx::DeviceName(name.clone()));
-         }
-
--        if let Some(start_location) = packet.cast::<StartLocationInformation>() {
++        }
++
 +        if self.identity.has_gps
 +            && let Some(start_location) = packet.cast::<StartLocationInformation>()
 +        {
@@ -9247,7 +9597,7 @@ index ac1d9de..512399a 100644
              debug!("Handled auth");
              return Ok(());
          }
-@@ -484,9 +678,35 @@ impl CsmSession for CarPlayServerSession {
+@@ -484,9 +827,35 @@ impl CsmSession for CarPlayServerSession {
          let mut accepted = false;
          let mut responded_to_wifi = false;
 
@@ -9284,7 +9634,7 @@ index ac1d9de..512399a 100644
              return Ok(());
          }
 
-@@ -494,9 +714,454 @@ impl CsmSession for CarPlayServerSession {
+@@ -494,9 +863,586 @@ impl CsmSession for CarPlayServerSession {
              && ClientSessionHelper::handle_wifi(&packet, _handle.clone(), &mut responded_to_wifi, wifi).await?
          {
              debug!("Handled wifi");
@@ -9643,6 +9993,138 @@ index ac1d9de..512399a 100644
 +    }
 +
 +    #[tokio::test]
++    async fn early_wireless_artwork_needs_a_matching_announcement_before_publication() {
++        let (mut session, _, mut events) = CarPlayServerSession::new(
++            None,
++            CarPlaySessionIdentity {
++                is_airplay_transport: true,
++                wants_now_playing: true,
++                ..Default::default()
++            },
++        );
++        session.subscriptions_started = true;
++        let (link, _drain) = AsyncClient::new(false, CsmRemote::AirPlay, Box::new(CsmSessionCallbacks::noop()));
++        let handle = link.handle();
++        let offer = CsmFileTransferEvent::Offer {
++            size: 1,
++            file_type: 2,
++            setup_data: vec![],
++        };
++        let completed = CsmFileTransferEvent::Completed {
++            size: 1,
++            data: vec![7],
++            file_type: 2,
++            setup_data: vec![],
++        };
++        let track = |pid, id| NowPlayingUpdate {
++            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
++                media_item_persistent_identifier: Some(pid),
++                media_item_artwork_file_transfer_identifier: id,
++                ..Default::default()
++            }),
++            ..Default::default()
++        };
++        session.on_now_playing(&track(1, None), &handle);
++        let mut next = || events.next().now_or_never().flatten();
++        assert!(matches!(next(), Some(CarPlayServerSessionEventTx::NowPlaying { .. })));
++        for event in [offer.clone(), completed.clone()] {
++            session
++                .on_file_event(129, event, handle.clone())
++                .await
++                .unwrap();
++        }
++        assert!(next().is_none());
++        session.on_now_playing(&track(2, Some(129)), &handle);
++        assert!(matches!(
++            next(),
++            Some(CarPlayServerSessionEventTx::CoverArtInvalidated { track_changed: true })
++        ));
++        assert!(matches!(next(), Some(CarPlayServerSessionEventTx::NowPlaying { .. })));
++        let Some(CarPlayServerSessionEventTx::CoverArt(ticket)) = next() else {
++            panic!("lost early cover")
++        };
++        assert_eq!(session.pending_art.lock().unwrap().take(ticket), Some(vec![7]));
++        session
++            .on_file_event(129, offer.clone(), handle.clone())
++            .await
++            .unwrap();
++        session.on_now_playing(&track(3, Some(129)), &handle);
++        assert!(matches!(
++            next(),
++            Some(CarPlayServerSessionEventTx::CoverArtInvalidated { track_changed: true })
++        ));
++        assert!(matches!(next(), Some(CarPlayServerSessionEventTx::NowPlaying { .. })));
++        assert!(next().is_none());
++        session
++            .on_file_event(129, completed.clone(), handle.clone())
++            .await
++            .unwrap();
++        let Some(CarPlayServerSessionEventTx::CoverArt(second)) = next() else {
++            panic!("lost cover completed after its announcement")
++        };
++        assert_ne!(second, ticket);
++        assert_eq!(session.pending_art.lock().unwrap().take(second), Some(vec![7]));
++        session
++            .on_file_event(129, offer.clone(), handle.clone())
++            .await
++            .unwrap();
++        session
++            .on_file_event(129, CsmFileTransferEvent::Cancelled, handle.clone())
++            .await
++            .unwrap();
++        assert!(session.early_art.is_none());
++        for event in [offer.clone(), completed.clone()] {
++            session
++                .on_file_event(129, event, handle.clone())
++                .await
++                .unwrap();
++        }
++        session.pending_art.lock().unwrap().set_enabled(false);
++        session.pending_art.lock().unwrap().set_enabled(true);
++        session.on_now_playing(&track(4, Some(129)), &handle);
++        assert!(matches!(next(), Some(CarPlayServerSessionEventTx::CoverArtInvalidated { .. })));
++        assert!(matches!(next(), Some(CarPlayServerSessionEventTx::NowPlaying { .. })));
++        assert!(next().is_none());
++        for event in [offer.clone(), completed.clone()] {
++            session
++                .on_file_event(130, event, handle.clone())
++                .await
++                .unwrap();
++        }
++        session.on_now_playing(&track(5, Some(131)), &handle);
++        session.on_now_playing(&track(6, Some(130)), &handle);
++        for event in [offer, completed] {
++            session
++                .on_file_event(132, event, handle.clone())
++                .await
++                .unwrap();
++        }
++        session.early_art.as_mut().unwrap().offered -= Duration::from_secs(3);
++        session.on_now_playing(&track(7, Some(132)), &handle);
++        for event in [
++            CsmFileTransferEvent::Offer {
++                size: 1,
++                file_type: 3,
++                setup_data: vec![],
++            },
++            CsmFileTransferEvent::Completed {
++                size: 1,
++                data: vec![8],
++                file_type: 3,
++                setup_data: vec![],
++            },
++        ] {
++            session
++                .on_file_event(132, event, handle.clone())
++                .await
++                .unwrap();
++        }
++        while let Some(event) = next() {
++            assert!(!matches!(event, CarPlayServerSessionEventTx::CoverArt(_)));
++        }
++    }
++
++    #[tokio::test]
 +    async fn cancelled_transfer_cannot_consume_a_reused_artwork_id() {
 +        let (mut session, _, _events) = CarPlayServerSession::new(None, CarPlaySessionIdentity::default());
 +        let (link, _drain) = AsyncClient::new(false, CsmRemote::AirPlay, Box::new(CsmSessionCallbacks::noop()));
@@ -9753,7 +10235,7 @@ index 3f3fef1..108f1f1 100644
                          ..CarPlaySessionIdentity::default()
                      };
 diff --git a/catplay_carplay_rx_gadget/src/server_wireless.rs b/catplay_carplay_rx_gadget/src/server_wireless.rs
-index 7e3b26c..4277247 100644
+index 7e3b26c..7148748 100644
 --- a/catplay_carplay_rx_gadget/src/server_wireless.rs
 +++ b/catplay_carplay_rx_gadget/src/server_wireless.rs
 @@ -1,6 +1,10 @@
@@ -9778,7 +10260,7 @@ index 7e3b26c..4277247 100644
  };
  use log::{debug, error, info, trace, warn};
  use macaddr::MacAddr6;
-@@ -54,6 +59,17 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
+@@ -54,6 +59,18 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
      bt_last_connect_cache_file: Option<String>,
      bt_last_connect_cache_loaded: bool,
 
@@ -9786,6 +10268,7 @@ index 7e3b26c..4277247 100644
 +    invite_kick_pending: Arc<AtomicBool>,
 +    bt_wireless_ready_seen: Arc<AtomicBool>,
 +    server_started_at: Option<Instant>,
++    passive_probes: Option<(Instant, usize)>,
 +    session_was_active: bool,
 +    had_completed_session: bool,
 +    deferred_for_bt_gate: bool,
@@ -9796,7 +10279,7 @@ index 7e3b26c..4277247 100644
      burst_wakeups: bool,
  }
 
-@@ -97,6 +113,17 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+@@ -97,6 +114,18 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                  last_mac: None,
                  bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                  bt_last_connect_cache_loaded: false,
@@ -9804,6 +10287,7 @@ index 7e3b26c..4277247 100644
 +                invite_kick_pending: Arc::new(AtomicBool::new(false)),
 +                bt_wireless_ready_seen: Arc::new(AtomicBool::new(false)),
 +                server_started_at: None,
++                passive_probes: None,
 +                session_was_active: false,
 +                had_completed_session: false,
 +                deferred_for_bt_gate: false,
@@ -9814,7 +10298,7 @@ index 7e3b26c..4277247 100644
                  burst_wakeups: false,
              },
              Ok(LocalState::Initial),
-@@ -197,12 +224,12 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+@@ -197,12 +226,12 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
      }
 
      fn sync_bt_last_connect(&mut self) {
@@ -9832,7 +10316,7 @@ index 7e3b26c..4277247 100644
              let mac = last_connect.to_string();
              if fs::read_to_string(file).is_ok_and(|current| current.trim() == mac) {
                  return;
-@@ -215,6 +242,76 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+@@ -215,6 +244,76 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
          }
      }
 
@@ -9909,13 +10393,14 @@ index 7e3b26c..4277247 100644
      fn find_active_session(&mut self) -> Option<AirPlayReceiverHandleRef> {
          if let Some(session) = self.shared.borrow()
              && self.iface == session.iface()
-@@ -226,7 +323,20 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
+@@ -226,7 +325,21 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
      }
 
      pub fn set_invites_blocked(&mut self, blocked: bool) {
 -        self.invites_blocked = blocked;
 +        if self.invites_blocked != blocked {
 +            self.invites_blocked = blocked;
++            self.passive_probes = None;
 +            if !blocked {
 +                self.needs_advertisement_refresh = true;
 +                self.inviting_since = None;
@@ -9931,7 +10416,7 @@ index 7e3b26c..4277247 100644
      }
  }
 
-@@ -235,20 +345,31 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
+@@ -235,20 +348,31 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
          self.server.take().shutdown().await;
 
          self.bluetooth.take();
@@ -9972,7 +10457,7 @@ index 7e3b26c..4277247 100644
      }
  }
 
-@@ -257,7 +378,11 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -257,7 +381,11 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
      async fn on_update(&mut self, new: LocalStatus) -> LocalStatus {
          match new {
@@ -9985,7 +10470,7 @@ index 7e3b26c..4277247 100644
              Err(ref err) => error!("Entered error state: {err:?}"),
          };
 
-@@ -267,7 +392,16 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -267,7 +395,16 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                  server.shutdown().await;
              }
              self.bluetooth.take();
@@ -10002,7 +10487,7 @@ index 7e3b26c..4277247 100644
          }
 
          self.burst_wakeups = match new {
-@@ -275,6 +409,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -275,6 +412,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
              Ok(LocalState::Inviting | LocalState::Receiving | LocalState::Passive) => false,
              Ok(_) => true,
          };
@@ -10012,7 +10497,7 @@ index 7e3b26c..4277247 100644
 
          new
      }
-@@ -325,7 +462,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -325,7 +465,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                      Ok(v) => v,
                  };
 
@@ -10021,7 +10506,7 @@ index 7e3b26c..4277247 100644
                  LocalState::StartingBluetooth { hci: hci.clone(), mac }.into()
              }
              LocalState::StartingBluetooth { hci, mac } => {
-@@ -339,12 +476,21 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -339,12 +479,21 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                      wifi_is_wpa: self.wpa,
                      wifi_channel: self.channel,
                      is_usb_transport: false,
@@ -10045,7 +10530,7 @@ index 7e3b26c..4277247 100644
                  let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
                  mgr.start()
                      .await
-@@ -415,11 +561,17 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -415,11 +564,17 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                          mac: *mac,
                      }
                      .into(),
@@ -10067,17 +10552,18 @@ index 7e3b26c..4277247 100644
                  }
              }
 
-@@ -447,6 +599,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -447,6 +602,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                      .start_advertise()
                      .map_err(|err| LocalError::Bonjour(err.into()))?;
                  self.server.replace(server);
 +                self.server_started_at = Some(Instant::now());
++                self.passive_probes = None;
 +                self.inviting_since = None;
 +                self.inviting_recovery_stage = 0;
 
                  if let Some(last_bt_peer) = self.last_bt_peer {
                      return LocalState::StartingLastConnect {
-@@ -462,52 +617,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -462,52 +621,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                      false => LocalState::Inviting.into(),
                  }
              }
@@ -10134,7 +10620,7 @@ index 7e3b26c..4277247 100644
                  match self.invites_blocked {
                      true => LocalState::Passive.into(),
                      false => LocalState::Inviting.into(),
-@@ -515,53 +628,285 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
+@@ -515,53 +632,314 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
              }
              LocalState::Inviting {} => {
                  if self.find_active_session().is_some() {
@@ -10302,7 +10788,17 @@ index 7e3b26c..4277247 100644
 -                        hci: self.hci.clone(),
 -                        mac,
 -                        peer_mac,
--                    }
++                match active_now {
++                    false if self.invites_blocked => {
++                        // A phone may join Wi-Fi long before the wired head unit
++                        // is ready. Only browse; the TCP gate remains closed.
++                        if self.bt_wireless_ready_seen.load(Ordering::Acquire)
++                            && passive_probe_due(&mut self.passive_probes, Instant::now())
++                        {
++                            server.query_controllers();
++                        }
++                        LocalState::Passive.into()
+                     }
 -                    .into();
 -                }
 -
@@ -10310,8 +10806,6 @@ index 7e3b26c..4277247 100644
 -                    None if self.invites_blocked => LocalState::Passive.into(),
 -                    None => LocalState::Inviting.into(),
 -                    Some(_) => LocalState::Receiving.into(),
-+                match active_now {
-+                    false if self.invites_blocked => LocalState::Passive.into(),
 +                    false => LocalState::Inviting.into(),
 +                    true => LocalState::Receiving.into(),
                  }
@@ -10324,6 +10818,16 @@ index 7e3b26c..4277247 100644
 +const INVITING_RECOVERY_STAGE1_DELAY: Duration = Duration::from_secs(5);
 +const INVITING_RECOVERY_STAGE2_DELAY: Duration = Duration::from_secs(14);
 +const INVITING_RECOVERY_STAGE3_DELAY: Duration = Duration::from_secs(26);
++
++fn passive_probe_due(probes: &mut Option<(Instant, usize)>, now: Instant) -> bool {
++    let (next, count) = probes.get_or_insert((now, 0));
++    if *count >= 3 || now < *next {
++        return false;
++    }
++    *count += 1;
++    *next = now + Duration::from_secs(1 << *count);
++    true
++}
 +
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 +enum InvitingRecoveryAction {
@@ -10373,6 +10877,16 @@ index 7e3b26c..4277247 100644
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn passive_browsing_stops_even_if_usb_takes_minutes() {
++        let mut probes = None;
++        let start = Instant::now();
++        let seconds: Vec<_> = (0..=120)
++            .filter(|&s| passive_probe_due(&mut probes, start + Duration::from_secs(s)))
++            .collect();
++        assert_eq!(seconds, [0, 2, 6]);
++    }
 +
 +    #[tokio::test]
 +    async fn stopping_an_old_pager_cannot_clear_its_replacement() {
@@ -10449,10 +10963,10 @@ index 7e3b26c..4277247 100644
 +    }
 +}
 diff --git a/catplay_carplay_tx_gadget/src/carplay_client_session.rs b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
-index 2c748d1..7bc6474 100644
+index 2c748d1..24694f3 100644
 --- a/catplay_carplay_tx_gadget/src/carplay_client_session.rs
 +++ b/catplay_carplay_tx_gadget/src/carplay_client_session.rs
-@@ -1,26 +1,37 @@
+@@ -1,26 +1,38 @@
 -use std::time::Instant;
 +use std::sync::Arc;
 
@@ -10489,6 +11003,7 @@ index 2c748d1..7bc6474 100644
 +    extended_ui: bool,
 +    logged_ui_mode: bool,
 +    logged_hierarchy_reset: bool,
++    logged_audiobook_speed: bool,
 +    unhandled_reports: u8,
 +    digital_audio: Option<bool>,
 +    sample_rates_resolved: bool,
@@ -10498,7 +11013,7 @@ index 2c748d1..7bc6474 100644
  }
 
  fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>> {
-@@ -32,143 +43,65 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
+@@ -32,143 +44,65 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
      (!ids.is_empty()).then(|| ids.into())
  }
 
@@ -10692,7 +11207,7 @@ index 2c748d1..7bc6474 100644
      async fn handle_legacy_message(
          &mut self,
          message: LingoMessage,
-@@ -183,20 +116,97 @@ impl CarPlayClientSession {
+@@ -183,20 +117,97 @@ impl CarPlayClientSession {
              });
              Self::send_legacy(handle, Outgoing::new(message, intent))
          };
@@ -10795,7 +11310,7 @@ index 2c748d1..7bc6474 100644
          } else if message
              .cast::<general::RequestTransportMaxPayloadSize>()
              .is_some()
-@@ -245,10 +255,29 @@ impl CarPlayClientSession {
+@@ -245,10 +256,29 @@ impl CarPlayClientSession {
                  .filter_map(|token| {
                      use general::{AckFIDTokenValuesTokenACKs as Out, SetFIDTokenValuesTokens as In};
                      Some(match token {
@@ -10829,7 +11344,7 @@ index 2c748d1..7bc6474 100644
                          In::AccessoryCapsToken(_) => Out::AccessoryCapsToken(general::AckFIDTokenValuesTokenACKsAccessoryCapsToken {
                              ack_status: general::AckFIDTokenValuesTokenACKsAccessoryCapsTokenAckStatus::Accepted,
                          }),
-@@ -298,6 +327,14 @@ impl CarPlayClientSession {
+@@ -298,6 +328,14 @@ impl CarPlayClientSession {
                      TransactionIntent::New { start_transaction: true },
                  ),
              )?;
@@ -10844,7 +11359,7 @@ index 2c748d1..7bc6474 100644
          } else if let Some(cert) = message.cast::<general::RetAccessoryAuthenticationInfo>() {
              if cert.certificate_current_section_index == Some(cert.certificate_maximum_section_index.unwrap_or(0)) {
                  reply(
-@@ -322,13 +359,19 @@ impl CarPlayClientSession {
+@@ -322,13 +360,19 @@ impl CarPlayClientSession {
                          }),
                      ),
                  )?;
@@ -10871,7 +11386,7 @@ index 2c748d1..7bc6474 100644
              } else {
                  reply(
                      general::LingoMessage::IPodAck(general::IPodAck {
-@@ -379,8 +422,22 @@ impl CarPlayClientSession {
+@@ -379,8 +423,22 @@ impl CarPlayClientSession {
              if pending_command == Some(audio::GetAccessorySampleRateCaps::KEY) {
                  if let Some(id) = transaction_id {
                      handle.finish_lingo_transaction(id);
@@ -10894,7 +11409,7 @@ index 2c748d1..7bc6474 100644
          } else if message.cast::<audio::TrackNewAudioAttributes>().is_some() {
              reply(
                  audio::LingoMessage::AccessoryAck(audio::AccessoryAck {
-@@ -403,58 +460,40 @@ impl CarPlayClientSession {
+@@ -403,58 +461,40 @@ impl CarPlayClientSession {
                  .into(),
                  &handle,
              )?;
@@ -10987,7 +11502,31 @@ index 2c748d1..7bc6474 100644
              }
          } else if message.cast::<general::RequestiPodName>().is_some() {
              reply(
-@@ -550,27 +589,6 @@ impl CarPlayClientSession {
+@@ -505,6 +545,23 @@ impl CarPlayClientSession {
+                 .into(),
+                 &handle,
+             )?;
++        } else if message.cast::<extended::GetAudiobookSpeed>().is_some() {
++            reply(
++                extended::LingoMessage::ReturnAudiobookSpeed(extended::ReturnAudiobookSpeed {
++                    audiobook_speed_status_code: extended::ReturnAudiobookSpeedAudiobookSpeedStatusCode::Normal,
++                })
++                .into(),
++                &handle,
++            )?;
++            if !self.logged_audiobook_speed {
++                self.logged_audiobook_speed = true;
++                log::info!("USB iAP1 ReturnAudiobookSpeed queued: has_id={}", transaction_id.is_some());
++            }
++        } else if message.cast::<extended::GetArtworkFormats>().is_some() {
++            reply(
++                extended::LingoMessage::RetArtworkFormats(extended::RetArtworkFormats { artwork_formats: vec![] }).into(),
++                &handle,
++            )?;
+         } else if message.cast::<extended::GetPlayStatus>().is_some() {
+             reply(
+                 extended::LingoMessage::ReturnPlayStatus(extended::ReturnPlayStatus {
+@@ -550,27 +607,6 @@ impl CarPlayClientSession {
                  .into(),
                  &handle,
              )?;
@@ -11015,7 +11554,7 @@ index 2c748d1..7bc6474 100644
          } else if message
              .cast::<extended::GetColorDisplayImageLimits>()
              .is_some()
-@@ -632,24 +650,8 @@ impl CarPlayClientSession {
+@@ -632,24 +668,8 @@ impl CarPlayClientSession {
                  .into(),
                  &handle,
              )?;
@@ -11042,7 +11581,7 @@ index 2c748d1..7bc6474 100644
              reply(
                  extended::LingoMessage::IPodAck(extended::IPodAck {
                      command_result: result,
-@@ -661,6 +663,10 @@ impl CarPlayClientSession {
+@@ -661,6 +681,10 @@ impl CarPlayClientSession {
                  .into(),
                  &handle,
              )?;
@@ -11053,7 +11592,7 @@ index 2c748d1..7bc6474 100644
          } else if message
              .cast::<display::SetRemoteEventNotification>()
              .is_some()
-@@ -676,10 +682,43 @@ impl CarPlayClientSession {
+@@ -676,10 +700,51 @@ impl CarPlayClientSession {
                  .into(),
                  &handle,
              )?;
@@ -11079,8 +11618,16 @@ index 2c748d1..7bc6474 100644
 +    // idempotent, but no record or track can be selected or retrieved.
 +    match request {
 +        ResetDBSelection(_) | ResetDBSelectionHierarchy(_) | SetPlayStatusChangeNotification(_) => Some(Ack::OK),
++        SetAudiobookSpeed(_)
++        | GetCurrentPlayingTrackChapterInfo(_)
++        | SetCurrentPlayingTrackChapter(_)
++        | GetCurrentPlayingTrackChapterPlayStatus(_)
++        | GetCurrentPlayingTrackChapterName(_)
++        | GetCurrentPlayingTrackIndex(_) => Some(Ack::CommandUnavailableInThisIPodMode),
 +        GetUIDTrackInfo(_) => Some(Ack::UnknownID),
-+        SelectDBRecord(_)
++        GetTrackArtworkData(_)
++        | GetTrackArtworkTimes(_)
++        | SelectDBRecord(_)
 +        | SelectSortDBRecord(_)
 +        | RetrieveCategorizedDatabaseRecords(_)
 +        | GetDBTrackInfo(_)
@@ -11097,7 +11644,7 @@ index 2c748d1..7bc6474 100644
  #[async_trait]
  impl CsmSession for CarPlayClientSession {
      async fn on_legacy_message(
-@@ -694,9 +733,7 @@ impl CsmSession for CarPlayClientSession {
+@@ -694,9 +759,7 @@ impl CsmSession for CarPlayClientSession {
      }
 
      async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
@@ -11108,7 +11655,7 @@ index 2c748d1..7bc6474 100644
 
          if !_handle.is_downgrade() {
              self.send(&StartIdentification::default(), &_handle)?;
-@@ -704,11 +741,21 @@ impl CsmSession for CarPlayClientSession {
+@@ -704,11 +767,21 @@ impl CsmSession for CarPlayClientSession {
          Ok(())
      }
 
@@ -11133,7 +11680,7 @@ index 2c748d1..7bc6474 100644
 
          if let Some(id) = IdentificationInformation::cast(&packet) {
              if id.wants_tx(CarPlayStartSession::PACKET_ID) {
-@@ -729,6 +776,9 @@ impl CsmSession for CarPlayClientSession {
+@@ -729,6 +802,9 @@ impl CsmSession for CarPlayClientSession {
 
              self.rejected_start_session = false;
              self.id = id.clone();
@@ -11143,7 +11690,7 @@ index 2c748d1..7bc6474 100644
              self.send(&IdentificationAccepted::default(), &_handle)?;
              self.send(&RequestAuthenticationCertificate::default(), &_handle)?;
 
-@@ -773,9 +823,14 @@ impl CsmSession for CarPlayClientSession {
+@@ -773,9 +849,14 @@ impl CsmSession for CarPlayClientSession {
                  )?;
              }
              if self.id.wants_rx(DeviceInformationUpdate::PACKET_ID) {
@@ -11159,7 +11706,7 @@ index 2c748d1..7bc6474 100644
                      },
                      &_handle,
                  )?;
-@@ -795,55 +850,63 @@ impl CsmSession for CarPlayClientSession {
+@@ -795,55 +876,63 @@ impl CsmSession for CarPlayClientSession {
                  )?;
              }
 
@@ -11211,24 +11758,24 @@ index 2c748d1..7bc6474 100644
 -            // })?;
 -        };
 +        }
-
--        if let Some(awci) = packet.cast::<AccessoryWiFiConfigurationInformation>() {
--            debug!("Got Wi-Fi details: {awci:?}");
++
 +        if packet.cast::<StopNowPlayingUpdates>().is_some()
 +            && let Some(bridge) = self.bridge.as_ref()
 +        {
 +            bridge.on_car_stop_now_playing(&_handle);
++        }
+
+-        if let Some(awci) = packet.cast::<AccessoryWiFiConfigurationInformation>() {
+-            debug!("Got Wi-Fi details: {awci:?}");
++        if let Some(set_np) = packet.cast::<SetNowPlayingInformation>()
++            && let Some(bridge) = self.bridge.as_ref()
++        {
++            bridge.on_car_set_now_playing(&_handle, set_np);
          }
 
 -        if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
 -            debug!("Got now playing request??: {snpu:?}");
 -            self.send_now_playing(_handle.clone())?;
-+        if let Some(set_np) = packet.cast::<SetNowPlayingInformation>()
-+            && let Some(bridge) = self.bridge.as_ref()
-+        {
-+            bridge.on_car_set_now_playing(&_handle, set_np);
-+        }
-+
 +        if let Some(call_sub) = packet.cast::<StartCallStateUpdates>()
 +            && let Some(bridge) = self.bridge.as_ref()
 +        {
@@ -11266,7 +11813,7 @@ index 2c748d1..7bc6474 100644
          }
 
          if let Some(request) = packet.cast::<StartBluetoothConnectionUpdates>() {
-@@ -929,7 +992,9 @@ impl CsmSession for CarPlayClientSession {
+@@ -929,7 +1018,9 @@ impl CsmSession for CarPlayClientSession {
                      face_time_audio_enabled: request.face_time_audio_enabled.then_some(false),
                      face_time_video_enabled: request.face_time_video_enabled.then_some(false),
                      mute_status: request.mute_status.then_some(false),
@@ -11277,7 +11824,7 @@ index 2c748d1..7bc6474 100644
                      new_voicemail_count: request.new_voicemail_count.then_some(0),
                      initiate_call_available: request.initiate_call_available.then_some(false),
                      end_and_accept_available: request.end_and_accept_available.then_some(false),
-@@ -942,7 +1007,7 @@ impl CsmSession for CarPlayClientSession {
+@@ -942,7 +1033,7 @@ impl CsmSession for CarPlayClientSession {
              )?;
          }
 
@@ -11286,7 +11833,7 @@ index 2c748d1..7bc6474 100644
              debug!("Got call state request");
              self.send(&CallStateUpdate::default(), &_handle)?;
          }
-@@ -959,15 +1024,23 @@ impl CsmSession for CarPlayClientSession {
+@@ -959,15 +1050,23 @@ impl CsmSession for CarPlayClientSession {
              )?;
          }
 
@@ -11312,7 +11859,7 @@ index 2c748d1..7bc6474 100644
  #[cfg(test)]
  mod legacy_tests {
      use super::*;
-@@ -1088,7 +1161,12 @@ mod legacy_tests {
+@@ -1088,7 +1187,12 @@ mod legacy_tests {
          fn send_file_reserve(&self) -> Option<u8> {
              None
          }
@@ -11326,7 +11873,7 @@ index 2c748d1..7bc6474 100644
      }
 
      fn identify(session: &mut CarPlayClientSession, handle: &Arc<Handle>, tx: &[u16], rx: &[u16]) -> CsmSessionResult<()> {
-@@ -1346,6 +1424,247 @@ mod legacy_tests {
+@@ -1346,6 +1450,261 @@ mod legacy_tests {
          assert_eq!(*handle.csm_count.lock().unwrap(), 1);
      }
 
@@ -11396,6 +11943,15 @@ index 2c748d1..7bc6474 100644
 +            replies
 +        }
 +        assert_eq!(exchange(&mut client, &mut drain, &[0, 3]).await, [vec![0, 4, 0]]);
++        assert_eq!(exchange(&mut client, &mut drain, &[4, 0, 9]).await, [vec![4, 0, 10, 0]]);
++        assert!(
++            exchange(&mut client, &mut drain, &[4, 0, 10, 0])
++                .await
++                .is_empty()
++        );
++        assert_eq!(exchange(&mut client, &mut drain, &[4, 0, 11, 1]).await, [vec![4, 0, 1, 16, 0, 11]]);
++        assert_eq!(exchange(&mut client, &mut drain, &[4, 0, 2]).await, [vec![4, 0, 1, 16, 0, 2]]);
++        assert_eq!(exchange(&mut client, &mut drain, &[4, 0, 14]).await, [vec![4, 0, 15]]);
 +        for hierarchy in [1, 2] {
 +            assert_eq!(
 +                exchange(&mut client, &mut drain, &[4, 0, 0x3b, hierarchy]).await,
@@ -11455,6 +12011,11 @@ index 2c748d1..7bc6474 100644
 +            [vec![10, 2, 0x12, 0x34]]
 +        );
 +        for _ in 0..2 {
++            assert_eq!(
++                exchange(&mut client, &mut drain, &[4, 0, 9, 0x12, 0x34]).await,
++                [vec![4, 0, 10, 0x12, 0x34, 0]]
++            );
++            assert_eq!(client.pending_lingo_summary(), (1, Some((10, 2))));
 +            assert_eq!(
 +                exchange(&mut client, &mut drain, &[4, 0, 0x3b, 0x12, 0x34, 1]).await,
 +                [vec![4, 0, 1, 0x12, 0x34, 0, 0, 0x3b]]
@@ -11574,7 +12135,7 @@ index 2c748d1..7bc6474 100644
      #[test]
      fn authentication_challenge_size_matches_mfi_certificate_generation() {
          for (certificate_len, challenge_len) in [(1, 20), (606, 20), (607, 32), (609, 32), (610, 20), (1280, 20)] {
-@@ -1540,6 +1859,74 @@ mod legacy_tests {
+@@ -1540,6 +1899,74 @@ mod legacy_tests {
          assert_eq!(response.token_ac_ks.len(), 1);
      }
 
@@ -12187,10 +12748,10 @@ index 9316a03..84b44ab 100644
 +}
 diff --git a/catplay_carplay_tx_gadget/src/iap2_bridge.rs b/catplay_carplay_tx_gadget/src/iap2_bridge.rs
 new file mode 100644
-index 0000000..cfaf9cd
+index 0000000..81460ba
 --- /dev/null
 +++ b/catplay_carplay_tx_gadget/src/iap2_bridge.rs
-@@ -0,0 +1,1660 @@
+@@ -0,0 +1,1669 @@
 +use std::sync::{Arc, Mutex, MutexGuard};
 +use std::time::{Duration, Instant};
 +
@@ -12208,10 +12769,17 @@ index 0000000..cfaf9cd
 +    first_forward: bool,
 +    progress: bool,
 +    track_changed: bool,
-+    changes: u8,
-+    artwork_received: bool,
-+    artwork_queued: bool,
-+    artwork_sent: bool,
++    changes: u32,
++    art_logs: u8,
++}
++
++impl MediaTrace {
++    fn artwork(&mut self, stage: &str) {
++        if self.art_logs < 48 {
++            self.art_logs += 1;
++            log::info!("Now Playing: bridge track={} artwork={stage}", self.changes.saturating_add(1));
++        }
++    }
 +}
 +
 +#[derive(Default)]
@@ -12275,6 +12843,7 @@ index 0000000..cfaf9cd
 +        self.art_retry_at = None;
 +        if let (Some(id), Some(car)) = (self.active_car_artwork_id.take(), self.car_handle.as_ref()) {
 +            car.send_file_cancel(id);
++            self.trace.artwork("car-cancelled");
 +        }
 +    }
 +
@@ -12307,10 +12876,10 @@ index 0000000..cfaf9cd
 +
 +    fn push_art(&mut self) {
 +        self.cancel_art();
-+        if self
++        if let Some(mask) = self
 +            .car_now_playing_sub
 +            .as_ref()
-+            .is_some_and(car_wants_artwork)
++            .filter(|sub| car_wants_artwork(sub))
 +            && let (Some(car), Some((ticket, jpeg))) = (&self.car_handle, &self.cover_art_jpeg)
 +        {
 +            // The phone may have changed tracks before the pump delivers invalidation.
@@ -12320,19 +12889,28 @@ index 0000000..cfaf9cd
 +                .is_some_and(|slot| slot.lock().unwrap().is_current(*ticket))
 +            {
 +                self.cover_art_jpeg = None;
++                self.trace.artwork("stale");
 +                return;
 +            }
-+            self.active_car_artwork_id = send_artwork_to_car(car, jpeg.clone());
++            // Bind the new car-side transfer to this item without replaying
++            // playback state or fields the head unit did not subscribe to.
++            let item = self
++                .merged_now_playing
++                .as_ref()
++                .and_then(|np| filter_now_playing(np, mask))
++                .and_then(|np| np.media_item_attributes)
++                .unwrap_or_default();
++            self.active_car_artwork_id = send_artwork_to_car(car, jpeg.clone(), item);
 +            if self.active_car_artwork_id.is_none() {
 +                self.art_failed();
-+            } else if !self.trace.artwork_queued {
-+                self.trace.artwork_queued = true;
-+                log::info!("Now Playing: first car artwork queued");
++            } else {
++                self.trace.artwork("car-queued");
 +            }
 +        }
 +    }
 +
 +    fn art_failed(&mut self) {
++        self.trace.artwork("car-failed");
 +        self.diagnostics.failure("artwork transfer");
 +        if self.art_retry_used {
 +            self.cover_art_jpeg = None;
@@ -12597,10 +13175,7 @@ index 0000000..cfaf9cd
 +            guard.active_car_artwork_id = None;
 +            if sent {
 +                guard.cover_art_jpeg = None;
-+                if !guard.trace.artwork_sent {
-+                    guard.trace.artwork_sent = true;
-+                    log::info!("Now Playing: first car artwork transfer completed");
-+                }
++                guard.trace.artwork("car-completed");
 +            } else {
 +                guard.art_failed();
 +            }
@@ -12805,8 +13380,8 @@ index 0000000..cfaf9cd
 +        guard.merged_now_playing = Some(merged);
 +        let queued = guard.push_metadata(Some(&delta));
 +        if std::mem::take(&mut guard.trace.track_changed) {
-+            if guard.trace.changes < 2 {
-+                guard.trace.changes += 1;
++            guard.trace.changes = guard.trace.changes.saturating_add(1);
++            if guard.trace.changes <= 12 {
 +                log::info!(
 +                    "Now Playing: phone track change #{} car update queued={queued}",
 +                    guard.trace.changes
@@ -12867,10 +13442,7 @@ index 0000000..cfaf9cd
 +            guard.cancel_art();
 +            guard.diagnostics.failure("invalid artwork");
 +        } else {
-+            if !guard.trace.artwork_received {
-+                guard.trace.artwork_received = true;
-+                log::info!("Now Playing: first phone artwork received");
-+            }
++            guard.trace.artwork("received");
 +            guard.cover_art_jpeg = Some((ticket, Arc::new(jpeg)));
 +            guard.push_art();
 +        }
@@ -12945,13 +13517,11 @@ index 0000000..cfaf9cd
 +    }
 +}
 +
-+fn send_artwork_to_car(car: &CsmClientHandleRef, jpeg: Arc<Vec<u8>>) -> Option<u8> {
++fn send_artwork_to_car(car: &CsmClientHandleRef, jpeg: Arc<Vec<u8>>, mut item: NowPlayingUpdateMediaItemAttributes) -> Option<u8> {
 +    let file_id = car.send_file_reserve()?;
++    item.media_item_artwork_file_transfer_identifier = Some(file_id);
 +    let announce = NowPlayingUpdate {
-+        media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
-+            media_item_artwork_file_transfer_identifier: Some(file_id),
-+            ..Default::default()
-+        }),
++        media_item_attributes: Some(item),
 +        playback_attributes: None,
 +    };
 +    if car.send(&announce).is_ok()
@@ -13878,11 +14448,224 @@ index b833a68..539a216 100644
      pub fn watch<E: BonjourEntryType>(&self) -> BonjourLiveCache<E> {
          let (handler, rx) = BonjourHandlerWatch::<E>::new();
          let handler = Arc::new(handler);
+diff --git a/core/catplay_bonjour/src/handler_watch.rs b/core/catplay_bonjour/src/handler_watch.rs
+index 73bd351..1ae21c3 100644
+--- a/core/catplay_bonjour/src/handler_watch.rs
++++ b/core/catplay_bonjour/src/handler_watch.rs
+@@ -31,10 +31,7 @@ impl<E: BonjourEntryType> BonjourHandler for BonjourHandlerWatch<E> {
+         self.sender
+             .send_if_modified(|s| match s.get_mut(&meta.fullname) {
+                 None => {
+-                    info!(
+-                        "Found new service {} on iface {} at {:?} with {:?}",
+-                        meta.fullname, meta.iface, meta.addrs, meta.txt
+-                    );
++                    info!("Found new service {} addresses={}", meta.service_type, meta.addrs.len());
+                     s.insert(meta.fullname.to_string(), BonjourCached::new(BonjourEntry::new(meta, entry)));
+                     true
+                 }
+@@ -44,10 +41,7 @@ impl<E: BonjourEntryType> BonjourHandler for BonjourHandlerWatch<E> {
+                     old.entry.meta = meta.clone();
+
+                     if changed && !old.masked {
+-                        info!(
+-                            "Found updated service {} on iface {} at {:?} with {:?}",
+-                            meta.fullname, meta.iface, meta.addrs, meta.txt
+-                        );
++                        info!("Found updated service {} addresses={}", meta.service_type, meta.addrs.len());
+                     }
+
+                     changed && !old.masked
+@@ -64,10 +58,7 @@ impl<E: BonjourEntryType> BonjourHandler for BonjourHandlerWatch<E> {
+             let removed = s.remove(fullname);
+             if let Some(removed) = removed {
+                 let meta = removed.entry.meta;
+-                warn!(
+-                    "Removed cached service {} on iface {} at {:?} with {:?}",
+-                    meta.fullname, meta.iface, meta.addrs, meta.txt
+-                );
++                warn!("Removed cached service {}", meta.service_type);
+                 true
+             } else {
+                 false
+diff --git a/core/catplay_bonjour/src/raw/mdns_announcer.rs b/core/catplay_bonjour/src/raw/mdns_announcer.rs
+index 3c49e38..550e83d 100644
+--- a/core/catplay_bonjour/src/raw/mdns_announcer.rs
++++ b/core/catplay_bonjour/src/raw/mdns_announcer.rs
+@@ -14,6 +14,7 @@ pub const MDNS_PORT: u16 = 5353;
+ pub const MDNS_MCAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+ pub const MDNS_MCAST_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb);
+
++#[cfg_attr(test, derive(Default))]
+ pub struct MdnsAnnouncer {
+     ifindex: u32,
+     iface_v4_addrs: Vec<Ipv4Addr>,
+@@ -325,22 +326,18 @@ impl MdnsAnnouncer {
+     }
+
+     pub fn send_mdns(&self, payload: &[u8]) -> io::Result<()> {
+-        let mut sent = false;
+-
+-        if let Some(sock_v4) = &self.sock_v4 {
+-            let _ = sock_v4.send_to(payload, SocketAddrV4::new(MDNS_MCAST_V4, MDNS_PORT));
+-            sent = true;
+-        }
+-
+-        if let Some(sock_v6) = &self.sock_v6 {
+-            let _ = sock_v6.send_to(payload, SocketAddrV6::new(MDNS_MCAST_V6, MDNS_PORT, 0, self.ifindex));
+-            sent = true;
+-        }
+-
+-        if sent {
+-            Ok(())
+-        } else {
+-            Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "no multicast sockets available"))
++        let v4 = self
++            .sock_v4
++            .as_ref()
++            .map(|sock| sock.send_to(payload, SocketAddrV4::new(MDNS_MCAST_V4, MDNS_PORT)));
++        let v6 = self
++            .sock_v6
++            .as_ref()
++            .map(|sock| sock.send_to(payload, SocketAddrV6::new(MDNS_MCAST_V6, MDNS_PORT, 0, self.ifindex)));
++        match (v4, v6) {
++            (Some(Ok(_)), _) | (_, Some(Ok(_))) => Ok(()),
++            (Some(Err(err)), _) | (_, Some(Err(err))) => Err(err),
++            _ => Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "no multicast sockets available")),
+         }
+     }
+ }
 diff --git a/core/catplay_bonjour/src/raw/mdns_backend.rs b/core/catplay_bonjour/src/raw/mdns_backend.rs
-index f67b175..afdc02b 100644
+index f67b175..be23ac3 100644
 --- a/core/catplay_bonjour/src/raw/mdns_backend.rs
 +++ b/core/catplay_bonjour/src/raw/mdns_backend.rs
-@@ -264,7 +264,7 @@ impl RawMdnsBackend {
+@@ -22,7 +22,7 @@ use tokio_util::task::AbortOnDropHandle;
+
+ use crate::{
+     BonjourMeta, BonjourType,
+-    raw::{CLASS_IN, MdnsAnnouncer, MdnsCoder, TYPE_A, TYPE_AAAA, TYPE_PTR},
++    raw::{CLASS_IN, MdnsAnnouncer, MdnsCoder, TYPE_A, TYPE_AAAA, TYPE_PTR, TYPE_SRV, TYPE_TXT},
+ };
+
+ #[derive(Debug, Clone)]
+@@ -48,9 +48,85 @@ struct RawMdnsState {
+     iface_ips: Mutex<IfaceIps>,
+     registered: Mutex<HashMap<String, RegisteredService>>,
+     observed: Mutex<HashMap<String, ObservedService>>,
++    controller: Mutex<ControllerDiscovery>,
+     event_tx: broadcast::Sender<RawMdnsEvent>,
+ }
+
++const CONTROLLER: &str = "_carplay-ctrl._tcp.local.";
++
++// TXT and host addresses can arrive before the SRV that links them. Keep
++// only a short, interface-local assembly window, not a second service cache.
++#[derive(Default)]
++struct ControllerDiscovery {
++    fragments: Vec<(Instant, DnsRecord)>,
++    browse: Option<Instant>,
++    detail: Option<Instant>,
++    logs: u8,
++    logged_resolved: bool,
++}
++
++impl ControllerDiscovery {
++    fn remember(&mut self, records: &[DnsRecord], now: Instant) {
++        if !self
++            .browse
++            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
++        {
++            self.fragments.clear();
++            return;
++        }
++        self.fragments
++            .retain(|(when, rr)| now.duration_since(*when) < Duration::from_secs(rr.ttl.min(5).into()));
++        for rr in records {
++            match &rr.data {
++                DnsRData::Txt(_) if rr.name.ends_with(CONTROLLER) => {}
++                DnsRData::A(_) | DnsRData::Aaaa(_) => {}
++                DnsRData::Ptr(target) if rr.ttl == 0 => {
++                    self.fragments
++                        .retain(|(_, old)| !old.name.eq_ignore_ascii_case(target));
++                    continue;
++                }
++                DnsRData::Srv { .. } if rr.ttl == 0 => {
++                    self.fragments
++                        .retain(|(_, old)| !old.name.eq_ignore_ascii_case(&rr.name));
++                    continue;
++                }
++                _ => continue,
++            }
++            self.fragments.retain(|(_, old)| {
++                !old.name.eq_ignore_ascii_case(&rr.name) || std::mem::discriminant(&old.data) != std::mem::discriminant(&rr.data)
++            });
++            if rr.ttl > 0 {
++                if self.fragments.len() == 24 {
++                    self.fragments.remove(0);
++                }
++                self.fragments.push((now, rr.clone()));
++            }
++        }
++    }
++
++    fn query(&mut self, announcer: &MdnsAnnouncer, name: &str, detail: bool) {
++        let last = if detail { &mut self.detail } else { &mut self.browse };
++        if last.is_some_and(|time| time.elapsed() < Duration::from_secs(1)) {
++            return;
++        }
++        *last = Some(Instant::now());
++        let packet = if detail {
++            build_pair_query_packet(name, TYPE_SRV, TYPE_TXT)
++        } else {
++            build_ptr_query_packet(name)
++        };
++        let result = announcer.send_mdns(&packet);
++        if self.logs < 12 {
++            self.logs += 1;
++            let kind = if detail { "SRV+TXT" } else { "PTR" };
++            match result {
++                Ok(()) => info!("Controller discovery query={kind} sent"),
++                Err(e) => warn!("Controller discovery query={kind} failed: {:?}", e.kind()),
++            }
++        }
++    }
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ struct IfaceIps {
+     v4: Vec<Ipv4Addr>,
+@@ -89,6 +165,7 @@ impl RawMdnsBackend {
+             iface_ips: Mutex::new(IfaceIps { v4, v6: init_v6 }),
+             registered: Mutex::new(HashMap::new()),
+             observed: Mutex::new(HashMap::new()),
++            controller: Default::default(),
+             event_tx,
+         });
+
+@@ -161,12 +238,21 @@ impl RawMdnsBackend {
+             .lock()
+             .unwrap()
+             .values()
+-            .filter(|v| v.meta.service_type == service_type)
++            .filter(|v| v.meta.service_type == service_type && v.expires_at > Instant::now() && !v.meta.addrs.is_empty())
+             .map(|v| v.meta.clone())
+             .collect()
+     }
+
+     pub fn query_service(&self, service_type: &str) {
++        if service_type == CONTROLLER {
++            let state = &self.inner.state;
++            state
++                .controller
++                .lock()
++                .unwrap()
++                .query(&state.announcer, service_type, false);
++            return;
++        }
+         let packet = build_ptr_query_packet(service_type);
+         let _ = self.inner.state.announcer.send_mdns(&packet);
+     }
+@@ -264,7 +350,7 @@ impl RawMdnsBackend {
      }
 
      pub fn unregister(&self, meta: &BonjourMeta, token: &Arc<AtomicBool>) {
@@ -13891,7 +14674,7 @@ index f67b175..afdc02b 100644
          {
              let mut guard = self.inner.state.registered.lock().unwrap();
              if let Some(reg) = guard.get(&meta.fullname)
-@@ -272,11 +272,32 @@ impl RawMdnsBackend {
+@@ -272,11 +358,32 @@ impl RawMdnsBackend {
              {
                  let reg = guard.remove(&meta.fullname).unwrap();
                  reg.canceled.store(true, Ordering::Relaxed);
@@ -13926,15 +14709,16 @@ index f67b175..afdc02b 100644
              let _ = self.inner.state.event_tx.send(RawMdnsEvent::Removed {
                  service_type: meta.service_type.clone(),
                  fullname: meta.fullname.clone(),
-@@ -549,6 +570,7 @@ impl RawMdnsBackend {
+@@ -549,6 +656,8 @@ impl RawMdnsBackend {
          let mut srv: HashMap<String, (String, u16, u32)> = HashMap::new();
          let mut txt: HashMap<String, (HashMap<String, String>, u32)> = HashMap::new();
          let mut host_ips: HashMap<String, (Vec<IpAddr>, u32)> = HashMap::new();
++        let mut withdrawn: HashMap<String, HashSet<IpAddr>> = HashMap::new();
 +        let mut removed_services: HashSet<String> = HashSet::new();
 
          for rr in records {
              match &rr.data {
-@@ -556,6 +578,7 @@ impl RawMdnsBackend {
+@@ -556,6 +665,7 @@ impl RawMdnsBackend {
                      if let Some((_, service_type)) = split_instance_and_service_type(target) {
                          if rr.ttl == 0 {
                              debug!("mDNS goodbye (PTR TTL=0): removing service_type={service_type}, fullname={target}");
@@ -13942,7 +14726,7 @@ index f67b175..afdc02b 100644
                              let _ = state.event_tx.send(RawMdnsEvent::Removed {
                                  service_type,
                                  fullname: target.clone(),
-@@ -567,24 +590,46 @@ impl RawMdnsBackend {
+@@ -567,26 +677,40 @@ impl RawMdnsBackend {
                      }
                  }
                  DnsRData::Srv { target, port } => {
@@ -13967,49 +14751,292 @@ index f67b175..afdc02b 100644
                  }
                  DnsRData::Txt(map) => {
 -                    txt.insert(rr.name.clone(), (map.clone(), rr.ttl));
-+                    if rr.ttl > 0 {
-+                        txt.insert(rr.name.clone(), (map.clone(), rr.ttl));
-+                    }
-                 }
-                 DnsRData::A(ip) => {
+-                }
+-                DnsRData::A(ip) => {
 -                    let entry = host_ips
 -                        .entry(dns_name_key(&rr.name))
 -                        .or_insert_with(|| (Vec::new(), rr.ttl));
 -                    entry.0.push(IpAddr::V4(*ip));
 -                    entry.1 = entry.1.min(rr.ttl);
 +                    if rr.ttl > 0 {
-+                        let entry = host_ips
-+                            .entry(dns_name_key(&rr.name))
-+                            .or_insert_with(|| (Vec::new(), rr.ttl));
-+                        entry.0.push(IpAddr::V4(*ip));
-+                        entry.1 = entry.1.min(rr.ttl);
++                        txt.insert(rr.name.clone(), (map.clone(), rr.ttl));
 +                    }
                  }
-                 DnsRData::Aaaa(ip) => {
+-                DnsRData::Aaaa(ip) => {
 -                    let entry = host_ips
 -                        .entry(dns_name_key(&rr.name))
 -                        .or_insert_with(|| (Vec::new(), rr.ttl));
 -                    entry.0.push(IpAddr::V6(*ip));
 -                    entry.1 = entry.1.min(rr.ttl);
-+                    if rr.ttl > 0 {
-+                        let entry = host_ips
-+                            .entry(dns_name_key(&rr.name))
-+                            .or_insert_with(|| (Vec::new(), rr.ttl));
-+                        entry.0.push(IpAddr::V6(*ip));
++                data => {
++                    let Some(ip) = data.ip() else { continue };
++                    let key = dns_name_key(&rr.name);
++                    if rr.ttl == 0 {
++                        withdrawn.entry(key).or_default().insert(ip);
++                    } else {
++                        let entry = host_ips.entry(key).or_insert_with(|| (Vec::new(), rr.ttl));
++                        entry.0.push(ip);
 +                        entry.1 = entry.1.min(rr.ttl);
 +                    }
                  }
-                 DnsRData::Unknown => {}
+-                DnsRData::Unknown => {}
              }
-@@ -602,6 +647,7 @@ impl RawMdnsBackend {
-                     .then(|| fullname.clone())
+         }
+
+@@ -594,22 +718,34 @@ impl RawMdnsBackend {
+         touched.extend(ptrs.keys().cloned());
+         touched.extend(srv.keys().cloned());
+         touched.extend(txt.keys().cloned());
+-        if !host_ips.is_empty() {
++        if !host_ips.is_empty() || !withdrawn.is_empty() {
+             let observed = state.observed.lock().unwrap();
+             touched.extend(observed.iter().filter_map(|(fullname, observed)| {
+-                host_ips
+-                    .contains_key(&dns_name_key(&observed.meta.hostname))
+-                    .then(|| fullname.clone())
++                let key = dns_name_key(&observed.meta.hostname);
++                let lost_address = observed.meta.service_type == CONTROLLER
++                    && withdrawn
++                        .get(&key)
++                        .is_some_and(|lost| observed.meta.ips.iter().any(|ip| lost.contains(ip)));
++                (lost_address || host_ips.contains_key(&key)).then(|| fullname.clone())
              }));
          }
 +        touched.retain(|fullname| !removed_services.contains(fullname));
 
          let now = Instant::now();
++        let mut controller = state.controller.lock().unwrap();
++        controller.remember(records, now);
          for fullname in touched {
-@@ -958,3 +1004,42 @@ fn split_instance_and_service_type(fullname: &str) -> Option<(String, String)> {
+             let Some((instance_name, service_type)) = split_instance_and_service_type(&fullname) else {
+                 continue;
+             };
+
+-            let mut old = state.observed.lock().unwrap().get(&fullname).cloned();
++            let old = state
++                .observed
++                .lock()
++                .unwrap()
++                .get(&fullname)
++                .filter(|v| v.expires_at > now)
++                .cloned();
+
+             let hostname = srv
+                 .get(&fullname)
+@@ -622,27 +758,73 @@ impl RawMdnsBackend {
+                 .or_else(|| old.as_ref().map(|o| o.meta.port))
+                 .unwrap_or(0);
+
++            if port == 0 || hostname.is_empty() {
++                if service_type == CONTROLLER
++                    && ptrs.contains_key(&fullname)
++                    && controller
++                        .browse
++                        .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
++                {
++                    controller.query(&state.announcer, &fullname, true);
++                }
++                continue;
++            }
++
++            let host_key = dns_name_key(&hostname);
++            if service_type == CONTROLLER && (srv.contains_key(&fullname) || host_ips.contains_key(&host_key)) {
++                for (when, rr) in &controller.fragments {
++                    let ttl = rr
++                        .ttl
++                        .saturating_sub(now.duration_since(*when).as_secs() as u32);
++                    if let DnsRData::Txt(props) = &rr.data
++                        && rr.name.eq_ignore_ascii_case(&fullname)
++                    {
++                        txt.entry(fullname.clone())
++                            .or_insert_with(|| (props.clone(), ttl));
++                    }
++                    if rr.name.eq_ignore_ascii_case(&hostname)
++                        && let Some(ip) = rr.data.ip()
++                    {
++                        let addresses = host_ips
++                            .entry(host_key.clone())
++                            .or_insert_with(|| (Vec::new(), ttl));
++                        if !addresses.0.contains(&ip) {
++                            addresses.0.push(ip);
++                        }
++                        addresses.1 = addresses.1.min(ttl);
++                    }
++                }
++            }
++
+             let txt_map = txt
+                 .get(&fullname)
+                 .map(|v| v.0.clone())
+                 .or_else(|| old.as_ref().map(|o| o.meta.txt.clone()))
+                 .unwrap_or_default();
+
+-            let ips = host_ips
+-                .get(&dns_name_key(&hostname))
++            let mut ips = host_ips
++                .get(&host_key)
+                 .map(|v| v.0.clone())
+-                .or_else(|| old.as_ref().map(|o| o.meta.ips.clone()))
++                .or_else(|| {
++                    old.as_ref()
++                        .filter(|o| o.meta.hostname.eq_ignore_ascii_case(&hostname))
++                        .map(|o| o.meta.ips.clone())
++                })
+                 .unwrap_or_default();
+-
+-            if port == 0 || hostname.is_empty() {
+-                continue;
++            if service_type == CONTROLLER {
++                if let Some(lost) = withdrawn.get(&host_key) {
++                    ips.retain(|ip| !lost.contains(ip));
++                }
++                // Alternating A and AAAA replies must not keep interrupting an invitation.
++                ips.sort_unstable();
++                ips.dedup();
+             }
+
+             let ttl = [
+                 ptrs.get(&fullname).map(|v| v.1),
+                 srv.get(&fullname).map(|v| v.2),
+                 txt.get(&fullname).map(|v| v.1),
+-                host_ips.get(&dns_name_key(&hostname)).map(|v| v.1),
++                host_ips.get(&host_key).map(|v| v.1),
+             ]
+             .into_iter()
+             .flatten()
+@@ -664,29 +846,46 @@ impl RawMdnsBackend {
+                 fullname: fullname.clone(),
+             };
+
+-            let changed = old.as_mut().map(|o| o.meta != meta).unwrap_or(true);
++            let changed = old.as_ref().is_none_or(|o| o.meta != meta);
+
++            let mut expires_at = now + Duration::from_secs(ttl.max(1) as u64);
++            if service_type == CONTROLLER
++                && let Some(previous) = &old
++                && (!srv.contains_key(&fullname) || !host_ips.contains_key(&host_key))
++            {
++                // A PTR refresh alone does not renew an old address or port.
++                expires_at = expires_at.min(previous.expires_at);
++            }
+             state.observed.lock().unwrap().insert(
+                 fullname.clone(),
+                 ObservedService {
+                     meta: meta.clone(),
+-                    expires_at: now + Duration::from_secs(ttl.max(1) as u64),
++                    expires_at,
+                 },
+             );
+
+-            if changed {
+-                if meta.addrs.is_empty() {
+-                    debug!(
+-                        "mDNS resolved {} without host addresses for host {}; available host address records: {:?}; querying host",
+-                        meta.fullname,
+-                        meta.hostname,
+-                        host_ips.keys().collect::<Vec<_>>()
++            if meta.addrs.is_empty() {
++                if old.as_ref().is_some_and(|o| !o.meta.addrs.is_empty()) {
++                    let _ = state
++                        .event_tx
++                        .send(RawMdnsEvent::Removed { service_type, fullname });
++                }
++                if changed || (meta.service_type == CONTROLLER && ptrs.contains_key(&meta.fullname)) {
++                    let packet = build_pair_query_packet(&meta.hostname, TYPE_A, TYPE_AAAA);
++                    if let Err(err) = state.announcer.send_mdns(&packet) {
++                        debug!("mDNS address query failed: {:?}", err.kind());
++                    }
++                }
++            } else if changed {
++                if service_type == CONTROLLER && controller.browse.is_some() && !controller.logged_resolved {
++                    controller.logged_resolved = true;
++                    info!(
++                        "Controller discovery resolved: addresses={} txt={}",
++                        meta.addrs.len(),
++                        !meta.txt.is_empty()
+                     );
+-                    let packet = build_addr_query_packet(&meta.hostname);
+-                    let _ = state.announcer.send_mdns(&packet);
+-                } else {
+-                    let _ = state.event_tx.send(RawMdnsEvent::Resolved(meta));
+                 }
++                let _ = state.event_tx.send(RawMdnsEvent::Resolved(meta));
+             }
+         }
+     }
+@@ -714,7 +913,7 @@ fn build_ptr_query_packet(service_type: &str) -> Vec<u8> {
+     out
+ }
+
+-fn build_addr_query_packet(hostname: &str) -> Vec<u8> {
++fn build_pair_query_packet(hostname: &str, first: u16, second: u16) -> Vec<u8> {
+     let mut out = Vec::with_capacity(160);
+     // DNS header: id=0, flags=0(query), qd=2, an=0, ns=0, ar=0
+     out.extend_from_slice(&0u16.to_be_bytes());
+@@ -724,13 +923,26 @@ fn build_addr_query_packet(hostname: &str) -> Vec<u8> {
+     out.extend_from_slice(&0u16.to_be_bytes());
+     out.extend_from_slice(&0u16.to_be_bytes());
+
+-    write_question(&mut out, hostname, TYPE_A);
+-    write_question(&mut out, hostname, TYPE_AAAA);
++    write_question(&mut out, hostname, first);
++    write_question(&mut out, hostname, second);
+
+     out
+ }
+
+ fn write_question(out: &mut Vec<u8>, name: &str, qtype: u16) {
++    // A DNS-SD instance is one label even when its display name contains dots.
++    let name = if matches!(qtype, TYPE_SRV | TYPE_TXT)
++        && let Some(instance) = name
++            .strip_suffix(CONTROLLER)
++            .and_then(|name| name.strip_suffix('.'))
++        && (1..=63).contains(&instance.len())
++    {
++        out.push(instance.len() as u8);
++        out.extend_from_slice(instance.as_bytes());
++        CONTROLLER
++    } else {
++        name
++    };
+     for label in name.trim_end_matches('.').split('.') {
+         let bytes = label.as_bytes();
+         let take = bytes.len().min(u8::MAX as usize);
+@@ -771,14 +983,14 @@ struct DnsQuestion {
+     name: String,
+ }
+
+-#[derive(Debug)]
++#[derive(Debug, Clone)]
+ struct DnsRecord {
+     name: String,
+     ttl: u32,
+     data: DnsRData,
+ }
+
+-#[derive(Debug)]
++#[derive(Debug, Clone)]
+ enum DnsRData {
+     Ptr(String),
+     Srv { target: String, port: u16 },
+@@ -788,6 +1000,16 @@ enum DnsRData {
+     Unknown,
+ }
+
++impl DnsRData {
++    fn ip(&self) -> Option<IpAddr> {
++        match self {
++            Self::A(ip) => Some(IpAddr::V4(*ip)),
++            Self::Aaaa(ip) => Some(IpAddr::V6(*ip)),
++            _ => None,
++        }
++    }
++}
++
+ impl ParsedDnsMessage {
+     fn parse(buf: &[u8]) -> Option<Self> {
+         if buf.len() < 12 {
+@@ -958,3 +1180,135 @@ fn split_instance_and_service_type(fullname: &str) -> Option<(String, String)> {
      let service_type = format!("{}.", labels[idx..].join("."));
      Some((instance, service_type))
  }
@@ -14017,6 +15044,99 @@ index f67b175..afdc02b 100644
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    use crate::raw::MdnsBuilder;
++
++    #[test]
++    fn controller_resolution_reassembles_split_records_and_never_reuses_a_previous_host() {
++        const SERVICE: &str = "_carplay-ctrl._tcp.local.";
++        const NAME: &str = "phone._carplay-ctrl._tcp.local.";
++        let (event_tx, mut events) = broadcast::channel(8);
++        let state = Arc::new(RawMdnsState {
++            iface: "wlan0".into(),
++            announcer: MdnsAnnouncer::default(),
++            iface_ips: Mutex::new(IfaceIps { v4: vec![], v6: None }),
++            registered: Default::default(),
++            observed: Default::default(),
++            controller: Default::default(),
++            event_tx,
++        });
++        let backend = RawMdnsBackend {
++            inner: Arc::new(RawMdnsBackendInner {
++                state: state.clone(),
++                _tasks: vec![],
++                _btype: BonjourType::Ipv6AndIpv4,
++            }),
++        };
++        backend.query_service(SERVICE);
++        let receive = |build: fn(&mut MdnsBuilder)| {
++            let mut builder = MdnsBuilder::new(512);
++            build(&mut builder);
++            let mut packet = builder.build_header().to_vec();
++            packet.extend(builder.build_data());
++            RawMdnsBackend::on_packet(state.clone(), &packet, "[::1]:5353".parse().unwrap());
++        };
++        receive(|b| b.rr_ptr(SERVICE, 120, NAME, false));
++        assert!(state.controller.lock().unwrap().detail.is_some());
++        receive(|b| b.rr_txt(NAME, 120, &[b"srcvers=42"], true));
++        receive(|b| b.rr_aaaa("PHONE.local.", 120, Ipv6Addr::LOCALHOST.octets(), true));
++        assert!(events.try_recv().is_err());
++        receive(|b| b.rr_srv(NAME, 120, 1234, "phone.local.", true));
++        let Ok(RawMdnsEvent::Resolved(meta)) = events.try_recv() else {
++            panic!("lost split controller response")
++        };
++        assert_eq!(meta.addrs, ["[::1]:1234".parse::<SocketAddr>().unwrap()]);
++        assert_eq!(meta.txt["srcvers"], "42");
++        assert_eq!(backend.snapshot_service(SERVICE), [meta]);
++        receive(|b| b.rr_a("phone.local.", 120, [127, 0, 0, 1], true));
++        let Ok(RawMdnsEvent::Resolved(dual)) = events.try_recv() else {
++            panic!("missing IPv4 address")
++        };
++        assert_eq!(dual.addrs.len(), 2);
++        receive(|b| b.rr_aaaa("phone.local.", 120, Ipv6Addr::LOCALHOST.octets(), true));
++        assert!(events.try_recv().is_err());
++        receive(|b| b.rr_a("phone.local.", 0, [127, 0, 0, 1], true));
++        let Ok(RawMdnsEvent::Resolved(single)) = events.try_recv() else {
++            panic!("withdrawn IPv4 address still cached")
++        };
++        assert_eq!(single.addrs, ["[::1]:1234".parse::<SocketAddr>().unwrap()]);
++        receive(|b| b.rr_srv(NAME, 120, 4321, "other.local.", true));
++        assert!(backend.snapshot_service(SERVICE).is_empty());
++        assert!(matches!(events.try_recv(), Ok(RawMdnsEvent::Removed { .. })));
++        assert!(events.try_recv().is_err());
++        receive(|b| b.rr_a("other.local.", 120, [127, 0, 0, 1], true));
++        let Ok(RawMdnsEvent::Resolved(meta)) = events.try_recv() else {
++            panic!("missing host reply")
++        };
++        assert_eq!(meta.addrs, ["127.0.0.1:4321".parse::<SocketAddr>().unwrap()]);
++        receive(|b| b.rr_ptr(SERVICE, 0, NAME, false));
++        assert!(matches!(events.try_recv(), Ok(RawMdnsEvent::Removed { .. })));
++        receive(|b| b.rr_a("other.local.", 0, [127, 0, 0, 1], true));
++        receive(|b| b.rr_srv(NAME, 120, 1234, "other.local.", true));
++        assert!(events.try_recv().is_err());
++    }
++
++    #[test]
++    fn controller_queries_keep_instance_labels_and_do_not_reuse_expired_fragments() {
++        let packet = build_pair_query_packet("a.b._carplay-ctrl._tcp.local.", TYPE_SRV, TYPE_TXT);
++        assert_eq!(&packet[12..16], b"\x03a.b");
++        let parsed = ParsedDnsMessage::parse(&packet).unwrap();
++        assert!(!parsed.is_response);
++        assert_eq!(parsed.questions.len(), 2);
++        let now = Instant::now();
++        let mut cache = ControllerDiscovery {
++            browse: Some(now),
++            ..Default::default()
++        };
++        let rr = DnsRecord {
++            name: "a.local.".into(),
++            ttl: 1,
++            data: DnsRData::A(Ipv4Addr::LOCALHOST),
++        };
++        cache.remember(&[rr], now);
++        assert_eq!(cache.fragments.len(), 1);
++        cache.remember(&[], now + Duration::from_secs(1));
++        assert!(cache.fragments.is_empty());
++    }
 +
 +    #[test]
 +    fn goodbye_packet_emits_zero_ttl_service_records_only() {
@@ -15888,10 +17008,10 @@ index 9158f29..b75cf7f 100644
          hid->rx_pending = false;
      }
 diff --git a/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c b/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c
-index b051683..e39e5e8 100644
+index b051683..89f38ca 100644
 --- a/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c
 +++ b/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c
-@@ -46,6 +46,11 @@ struct iap2_hid {
+@@ -46,6 +46,12 @@ struct iap2_hid {
      struct delayed_work rx_work;
      struct hid_reports reports;
      bool rx_continuing;
@@ -15899,11 +17019,12 @@ index b051683..e39e5e8 100644
 +    bool logged_current_ack;
 +    bool logged_mode_reply;
 +    bool logged_hierarchy_ack;
++    bool logged_audiobook_speed;
 +    bool logged_sample_rates_query;
      struct workqueue_struct *tx_wq;
      struct mutex out_mutex;
  };
-@@ -78,8 +83,13 @@ static int iap2_hid_receive_report(struct iap2_hid *hid, struct iap2_hid_rx *rx)
+@@ -78,8 +84,13 @@ static int iap2_hid_receive_report(struct iap2_hid *hid, struct iap2_hid_rx *rx)
          return ret;
      /* Include HID padding. Only userspace knows where the iAP2 packet ends. */
      ret = hid->events->rx_data(hid->session, fragment.data, fragment.len);
@@ -15918,7 +17039,7 @@ index b051683..e39e5e8 100644
      return ret;
  }
 
-@@ -186,6 +196,35 @@ static void iap2_hid_finish_tx(struct iap2_hid_tx *tx, int status)
+@@ -186,6 +197,42 @@ static void iap2_hid_finish_tx(struct iap2_hid_tx *tx, int status)
 
      if (!req)
          return;
@@ -15944,6 +17065,13 @@ index b051683..e39e5e8 100644
 +        req->data[req->len - 2] == 0x3b) {
 +        tx->hid->logged_hierarchy_ack = true;
 +        pr_info("USB iAP1 ResetDBSelectionHierarchy ACK HID completion: status=%d\n", status);
++    }
++    if (!tx->hid->logged_audiobook_speed && (req->len == 7 || req->len == 9) &&
++        req->data[0] == 0x55 && req->data[1] == req->len - 3 &&
++        req->data[2] == 4 && req->data[3] == 0 && req->data[4] == 0x0a &&
++        req->data[req->len - 2] == 0) {
++        tx->hid->logged_audiobook_speed = true;
++        pr_info("USB iAP1 ReturnAudiobookSpeed HID completion: status=%d\n", status);
 +    }
 +    if (!tx->hid->logged_sample_rates_query && (req->len == 5 || req->len == 7) &&
 +        req->data[0] == 0x55 && req->data[1] == req->len - 3 &&
