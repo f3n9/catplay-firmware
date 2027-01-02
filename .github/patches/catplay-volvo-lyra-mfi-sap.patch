@@ -1,6 +1,6 @@
-From 222ca53e785ebc73717aa4692b30c094243fbe23 Mon Sep 17 00:00:00 2001
+From 219ade755ef12cb5616e01225c686ce9d8d2d72b Mon Sep 17 00:00:00 2001
 From: CatPlay Custom Build <noreply@github.com>
-Date: Sat, 2 Jan 2027 14:16:52 +0800
+Date: Sat, 2 Jan 2027 17:32:22 +0800
 Subject: [PATCH] carplay: isolate Volvo Lyra reconnects, displays and iAP2
  failures (V2.6)
 
@@ -22,6 +22,8 @@ Defer optional legacy audio queries and expire their reservations. Fence Bonjour
 
 Preserve live artwork transfers across sparse text and file-ID changes. Recheck missing metadata on active playback after an early start or auxiliary rebuild. Fence USB re-enumeration, trace software version replies and omit the optional rate query on one idle legacy retry.
 
+Correlate delayed queue and metadata updates without cancelling the current cover or clearing progress twice. Trace the USB capability reply and first HID exchanges without changing enumeration.
+
 Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
 ---
  Cargo.toml                                    |   27 +
@@ -39,18 +41,18 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  c2a/catplay_c2a/src/main_init.rs              |    3 +
  c2a/catplay_c2a/src/prod_gadget.rs            |  112 +-
  .../src/proxy_rpc/alt_screen_manager.rs       |   97 +-
- c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  |  799 ++++++-
+ c2a/catplay_c2a/src/proxy_rpc/car_manager.rs  |  799 +++++-
  .../proxy_rpc/car_to_iphone_command_task.rs   |   52 +-
  .../src/proxy_rpc/modes_arbiter.rs            |   27 +
  .../src/proxy_rpc/overlay_manager.rs          |  110 +-
  c2a/catplay_c2a/src/proxy_rpc/proxy_screen.rs |   42 +-
- c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    | 1169 +++++++++-
+ c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs    | 1214 ++++++++-
  c2a/catplay_c2a/src/proxy_rpc/tx_adapter.rs   |  150 +-
  .../src/carplay_rx/receiver_api.rs            |   25 +-
  .../src/carplay_rx/sink/cp_inviter.rs         |   90 +-
  .../src/carplay_rx/sink/iap_data.rs           |  223 ++
  .../src/carplay_rx/sink/mod.rs                |    1 +
- .../src/carplay_rx/sink/receiver.rs           |  740 ++++++-
+ .../src/carplay_rx/sink/receiver.rs           |  740 +++++-
  .../src/carplay_rx/sink/server.rs             |   58 +-
  .../src/carplay_rx/sink/session_guard.rs      |   49 +
  .../src/carplay_rx/sink/session_handle.rs     |   37 +-
@@ -60,7 +62,7 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  .../src/carplay_tx/transmitter_proxy.rs       |   50 +-
  carplay/catplay_carplay/src/common/mod.rs     |   17 +-
  .../src/ctrl/cp_ctrl_client.rs                |  129 +-
- .../src/ctrl/cp_ctrl_server.rs                |  263 ++-
+ .../src/ctrl/cp_ctrl_server.rs                |  263 +-
  .../src/ctrl/cp_ctrl_session.rs               |    4 +-
  .../src/events/command_queue.rs               |   11 +-
  .../src/events/events_client.rs               |   13 +-
@@ -84,18 +86,18 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  .../src/screen/screen_frame_codec.rs          |   58 +-
  .../src/screen/tx/screen_tx_proxy.rs          |   90 +
  .../catplay_carplay/tests/plist_dispatch.rs   |   50 +
- carplay/catplay_carplay/tests/transmitter.rs  |  753 ++++++-
- catplay_carplay_rx_gadget/src/iap2_session.rs | 1827 ++++++++++++++--
+ carplay/catplay_carplay/tests/transmitter.rs  |  753 +++++-
+ catplay_carplay_rx_gadget/src/iap2_session.rs | 2166 +++++++++++++++--
  catplay_carplay_rx_gadget/src/server.rs       |    2 +-
  .../src/server_wireless.rs                    |  574 ++++-
- .../src/carplay_client_session.rs             | 1226 ++++++++---
+ .../src/carplay_client_session.rs             | 1226 +++++++---
  catplay_carplay_tx_gadget/src/client.rs       |  344 ++-
- catplay_carplay_tx_gadget/src/iap2_bridge.rs  | 1904 +++++++++++++++++
+ catplay_carplay_tx_gadget/src/iap2_bridge.rs  | 1904 +++++++++++++++
  catplay_carplay_tx_gadget/src/lib.rs          |    3 +
  core/catplay_bonjour/src/bonjour.rs           |    6 +
  core/catplay_bonjour/src/handler_watch.rs     |   15 +-
  .../catplay_bonjour/src/raw/mdns_announcer.rs |   29 +-
- core/catplay_bonjour/src/raw/mdns_backend.rs  |  530 ++++-
+ core/catplay_bonjour/src/raw/mdns_backend.rs  |  530 +++-
  core/catplay_bonjour/src/raw/mdns_coder.rs    |   31 +
  core/catplay_csm/src/msg/iap2_ext.rs          |   33 +
  core/catplay_hap/src/aes/ctr_kernel.rs        |   12 +
@@ -115,11 +117,12 @@ Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
  core/catplay_tracing/src/logger.rs            |  127 +-
  .../g_iphone/gadget/iphone_dev.c              |   25 +-
  .../g_iphone/gadget/iphone_hid.c              |   44 +-
- .../g_iphone/iap2_hid/iap2_hid.c              |   56 +-
- .../src/carplay_phone_gadget.rs               |  263 ++-
- .../src/carplay_phone_gadget_tests.rs         |  241 ++-
+ .../g_iphone/gadget/libcomposite/composite.c  |   16 +
+ .../g_iphone/iap2_hid/iap2_hid.c              |   76 +-
+ .../src/carplay_phone_gadget.rs               |  263 +-
+ .../src/carplay_phone_gadget_tests.rs         |  241 +-
  usb/catplay_iap2_usb_host/src/phone_gadget.rs |    4 +
- 95 files changed, 12836 insertions(+), 1796 deletions(-)
+ 96 files changed, 13255 insertions(+), 1797 deletions(-)
  create mode 100644 carplay/catplay_carplay/src/carplay_rx/sink/iap_data.rs
  create mode 100644 catplay_carplay_tx_gadget/src/iap2_bridge.rs
  create mode 100644 core/catplay_hap/src/chacha/asm/chacha/arm.rs
@@ -3176,7 +3179,7 @@ index 75641e5..e78f803 100644
      }
  }
 diff --git a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
-index 5f91163..5376462 100644
+index 5f91163..a0f59a6 100644
 --- a/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 +++ b/c2a/catplay_c2a/src/proxy_rpc/rx_bridge.rs
 @@ -1,22 +1,74 @@
@@ -3458,7 +3461,7 @@ index 5f91163..5376462 100644
      }
 
      async fn open_microphone(
-@@ -79,87 +272,967 @@ impl AirPlayReceiverSink for CarPlayRxSession {
+@@ -79,87 +272,1012 @@ impl AirPlayReceiverSink for CarPlayRxSession {
          audio_type: AudioType,
          pcm_format: AudioStreamBasicDescription,
      ) -> RtspResult<AudioRecorderBox<i16>> {
@@ -3779,7 +3782,7 @@ index 5f91163..5376462 100644
 +    #[tokio::test]
 +    async fn airplay_identification_and_now_playing_reach_the_subscribed_wired_peer() {
 +        for (reject_optional, recover) in [(false, false), (true, false), (false, true)] {
-+            tokio::time::timeout(Duration::from_secs(4), negotiate_and_forward(reject_optional, recover))
++            tokio::time::timeout(Duration::from_secs(9), negotiate_and_forward(reject_optional, recover))
 +                .await
 +                .unwrap();
 +        }
@@ -4098,6 +4101,8 @@ index 5f91163..5376462 100644
 +            }),
 +        };
 +        let mut slow_car = None;
++        let mut late_details = None;
++        let mut sent_details = false;
 +        let mut sent_text = 0;
 +        let mut received_text = 0;
 +        let timings = [293, 770, 1210, 1774, 1900];
@@ -4123,7 +4128,7 @@ index 5f91163..5376462 100644
 +                Some(event) = received.next() => match event {
 +                    // The next song may arrive before the wired Success
 +                    // response has made it back to the bridge.
-+                    CarEvent::Cancelled(id) => assert!(delivered.contains(&id), "cover cancelled before delivery"),
++                    CarEvent::Cancelled(id) => assert!(announced != Some(id) && delivered.contains(&id), "cover cancelled before delivery"),
 +                    CarEvent::Artwork(id, data) => {
 +                        assert_eq!(announced.take(), Some(id));
 +                        delivered.push(id);
@@ -4143,9 +4148,24 @@ index 5f91163..5376462 100644
 +                                ..Default::default()
 +                            }).unwrap();
 +                        } else if track == 2 {
-+                            // The title arrives separately from the transfer identifier.
 +                            let file = phone.handle().send_file_reserve().unwrap();
-+                            phone.handle().send(&metadata(3, None)).unwrap();
++                            if live_text {
++                                // A live title from the previous song precedes the index.
++                                // The phone repeats it before supplying the real item.
++                                let mut draft = metadata(2, None);
++                                let item = draft.media_item_attributes.as_mut().unwrap();
++                                item.media_item_title = Some("live".into());
++                                item.media_item_album_title = Some("old album".into());
++                                phone.handle().send(&draft).unwrap();
++                                phone.handle().send(&NowPlayingUpdate {
++                                    playback_attributes: metadata(3, None).playback_attributes,
++                                    ..Default::default()
++                                }).unwrap();
++                                draft.playback_attributes = None;
++                                phone.handle().send(&draft).unwrap();
++                            } else {
++                                phone.handle().send(&metadata(3, None)).unwrap();
++                            }
 +                            phone.handle().send(&NowPlayingUpdate {
 +                                media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
 +                                    media_item_artwork_file_transfer_identifier: Some(file),
@@ -4170,6 +4190,12 @@ index 5f91163..5376462 100644
 +                    }
 +                    CarEvent::Update(update) => {
 +                        if let Some(media) = update.media_item_attributes.as_ref() {
++                            if live_text && track == 2 && media.media_item_title.as_deref() == Some("live") {
++                                if let Some(file) = media.media_item_artwork_file_transfer_identifier {
++                                    assert_eq!(announced.replace(file), None);
++                                }
++                                continue;
++                            }
 +                            if let Some(file) = media.media_item_artwork_file_transfer_identifier {
 +                                assert_eq!(media.media_item_title, Some(format!("track {track}")));
 +                                assert_eq!(media.media_item_artist, Some(format!("artist {track}")));
@@ -4244,6 +4270,9 @@ index 5f91163..5376462 100644
 +                                assert_eq!(update.playback_attributes.as_ref().unwrap().playback_status, Some(PlaybackStatus::Playing));
 +                            } else if track == 2 {
 +                                assert_eq!(update.playback_attributes.as_ref().unwrap().playback_elapsed_time_in_milliseconds, Some(0));
++                            } else if live_text && track == 3 {
++                                assert!(sent_details && announced.is_some(), "metadata must arrive during the wired transfer");
++                                assert!(update.playback_attributes.is_none());
 +                            }
 +                        } else {
 +                            assert_eq!(track, 1);
@@ -4305,6 +4334,20 @@ index 5f91163..5376462 100644
 +                    }).unwrap();
 +                    sent_text += 1;
 +                }
++                _ = async {
++                    let delay = if sent_details { 2859 } else { 1310 };
++                    tokio::time::sleep_until(late_details.unwrap() + Duration::from_millis(delay)).await
++                }, if late_details.is_some() => {
++                    if sent_details {
++                        late_details = None;
++                    } else {
++                        assert!(announced.is_some());
++                        let mut details = metadata(3, None);
++                        details.media_item_attributes.as_mut().unwrap().media_item_album_title = Some("new album".into());
++                        phone.handle().send(&details).unwrap();
++                        sent_details = true;
++                    }
++                }
 +                n = events.read_buf(&mut wire), if !shutdown => {
 +                    assert_ne!(n.unwrap(), 0);
 +                    for frame in codec.decode(&mut wire).unwrap().into_iter().flatten() {
@@ -4333,6 +4376,11 @@ index 5f91163..5376462 100644
 +                    sealed.extend_from_slice(tag.as_ref());
 +                    if package.len() == 4128 {
 +                        full_records += 1;
++                        // Let the preceding song's Success through, but stop
++                        // car replies before the bridge can offer this file.
++                        if live_text && completed == 2 && late_details.is_none() {
++                            late_details = Some(tokio::time::Instant::now());
++                        }
 +                        if let Some(file) = after_setup.take() {
 +                            assert_eq!(track, 1);
 +                            assert_eq!(completed, 1);
@@ -4349,7 +4397,7 @@ index 5f91163..5376462 100644
 +                    }
 +                    stream.write_all(&sealed).await.unwrap();
 +                }
-+                _ = from_car.sleep(), if slow_car.is_none() => wired.read_frame(&from_car.take().unwrap()),
++                _ = from_car.sleep(), if slow_car.is_none() && late_details.is_none() => wired.read_frame(&from_car.take().unwrap()),
 +                _ = to_car.sleep() => car.read_frame(&to_car.take().unwrap()),
 +                _ = wireless.sleep(), if !shutdown => {}
 +                _ = phone.sleep(), if !lost => {}
@@ -9274,10 +9322,10 @@ index ae0d225..67f7166 100644
 +    assert!(matches!(transmitter.raw_streams().cipher, AirPlayStreamEncryption::None));
 +}
 diff --git a/catplay_carplay_rx_gadget/src/iap2_session.rs b/catplay_carplay_rx_gadget/src/iap2_session.rs
-index ac1d9de..a95d417 100644
+index ac1d9de..c0992d5 100644
 --- a/catplay_carplay_rx_gadget/src/iap2_session.rs
 +++ b/catplay_carplay_rx_gadget/src/iap2_session.rs
-@@ -1,33 +1,77 @@
+@@ -1,33 +1,106 @@
 -use std::{fmt, time::Instant};
 +use std::sync::{Arc, Mutex};
 +use std::time::{Duration, Instant};
@@ -9320,8 +9368,35 @@ index ac1d9de..a95d417 100644
 +    started: Instant,
 +    before: NowPlayingUpdateMediaItemAttributes,
 +    update: NowPlayingUpdate,
-+    queue_changed: bool,
++    live: bool,
 +    restarted: bool,
++}
++
++impl PendingTrack {
++    fn from_previous_index(&self) -> bool {
++        if self
++            .update
++            .playback_attributes
++            .as_ref()
++            .is_some_and(|p| p.playback_queue_index.is_some())
++        {
++            return true;
++        }
++        let file = self
++            .update
++            .media_item_attributes
++            .as_ref()
++            .and_then(|m| m.media_item_artwork_file_transfer_identifier);
++        !self.restarted && self.live && (file.is_none() || file == self.before.media_item_artwork_file_transfer_identifier)
++    }
++}
++
++// A confirmed change can precede the queue index or the actual song text.
++// Consume each missing part once, without extending the correlation window.
++struct TrackStart {
++    at: Instant,
++    needs_queue: bool,
++    needs_text: bool,
 +}
 +
  /// A CSM session to connect with iPhone's iAP2 over USB, Bluetooth(Wi-Fi details advertisement only), or AirPlay RTSP transports.
@@ -9337,6 +9412,7 @@ index ac1d9de..a95d417 100644
      now_playing: Option<NowPlayingUpdate>,
 -    now_playing_summary: NowPlayingSummary,
 +    pending_track: Option<Box<PendingTrack>>,
++    track_start: Option<TrackStart>,
 +    last_advance: Option<Instant>,
      now_playing_next_cover_art: Option<u8>,
 -    cover_art_transfer_start: Option<Instant>,
@@ -9346,6 +9422,7 @@ index ac1d9de..a95d417 100644
 +    early_art: Option<EarlyArtwork>,
 +    art_logs: u8,
 +    field_logs: u8,
++    decision_logs: std::collections::BTreeMap<&'static str, u8>,
 +    track_number: u32,
 +    subscriptions_started: bool,
 +    identification_queued: bool,
@@ -9361,7 +9438,7 @@ index ac1d9de..a95d417 100644
      events_rx: mpsc::UnboundedReceiver<CarPlayServerSessionEventRx>,
      events_tx: mpsc::UnboundedSender<CarPlayServerSessionEventTx>,
  }
-@@ -54,6 +98,8 @@ pub struct CarPlaySessionIdentity {
+@@ -54,6 +127,8 @@ pub struct CarPlaySessionIdentity {
 
      /// Whether current session will be USB or Bluetooth/AirPlay one; some operations are illegal depending on the mode and will kill the connection.
      pub is_usb_transport: bool,
@@ -9370,7 +9447,7 @@ index ac1d9de..a95d417 100644
 
      pub has_gps: bool,
 
-@@ -78,6 +124,7 @@ impl Default for CarPlaySessionIdentity {
+@@ -78,6 +153,7 @@ impl Default for CarPlaySessionIdentity {
              wifi_is_wpa: true,
              wifi_channel: None,
              is_usb_transport: false,
@@ -9378,7 +9455,7 @@ index ac1d9de..a95d417 100644
              has_gps: false,
              wants_now_playing: false,
          }
-@@ -86,24 +133,29 @@ impl Default for CarPlaySessionIdentity {
+@@ -86,24 +162,29 @@ impl Default for CarPlaySessionIdentity {
 
  #[allow(clippy::large_enum_variant)]
  pub enum CarPlayServerSessionEventTx {
@@ -9416,7 +9493,7 @@ index ac1d9de..a95d417 100644
  }
 
  pub enum CarPlayServerSessionEventRx {
-@@ -113,102 +165,426 @@ pub enum CarPlayServerSessionEventRx {
+@@ -113,102 +194,488 @@ pub enum CarPlayServerSessionEventRx {
      FeedGpsNmea(LocationInformation),
  }
 
@@ -9457,18 +9534,15 @@ index ac1d9de..a95d417 100644
 +        {
 +            self.last_advance = Some(now);
 +        }
-+        let queue_changed = playback
-+            .and_then(|p| p.playback_queue_index)
-+            .zip(incoming.and_then(|p| p.playback_queue_index))
-+            .is_some_and(|(a, b)| a != b);
++        let old_index = playback.and_then(|p| p.playback_queue_index);
++        let index = incoming.and_then(|p| p.playback_queue_index);
++        let queue_changed = old_index.zip(index).is_some_and(|(a, b)| a != b);
 +        let restarted = elapsed.is_some_and(|(a, b)| a > b && b <= 2000);
-+        let Some(old) = self
-+            .now_playing
-+            .as_ref()
-+            .and_then(|p| p.media_item_attributes.as_ref())
-+        else {
++        let Some(previous) = self.now_playing.as_ref() else {
 +            return (None, "initial");
          };
++        let empty = NowPlayingUpdateMediaItemAttributes::default();
++        let old = previous.media_item_attributes.as_ref().unwrap_or(&empty);
 +        let media = np.media_item_attributes.as_ref();
 +        if let Some((a, b)) = old
 +            .media_item_persistent_identifier
@@ -9477,6 +9551,15 @@ index ac1d9de..a95d417 100644
 +            && b != 0
 +        {
 +            self.pending_track = None;
++            if a != b {
++                self.track_start = (old_index.is_some() && index.is_none()).then_some(TrackStart {
++                    at: now,
++                    needs_queue: true,
++                    needs_text: false,
++                });
++            } else if index.is_some() {
++                self.track_start = None;
++            }
 +            return ((a != b).then(|| np.clone()), "id");
 +        }
 
@@ -9484,10 +9567,45 @@ index ac1d9de..a95d417 100644
 -            title: media_item.media_item_title.clone(),
 -            artists: media_item.media_item_artist.clone(),
 -            album: media_item.media_item_album_title.clone(),
++        let fresh_title = media.is_some_and(|m| text_changed(&old.media_item_title, &m.media_item_title));
++        let fresh_artist = media.is_some_and(|m| text_changed(&old.media_item_artist, &m.media_item_artist));
++        let art = media.and_then(|m| m.media_item_artwork_file_transfer_identifier);
++        let replacing_art = old
++            .media_item_artwork_file_transfer_identifier
++            .is_some_and(|id| art.is_some_and(|next| next != id) || early_cover);
++        if replacing_art
++            || (restarted && elapsed.is_some_and(|(old, _)| old > 2000))
++            || self
++                .track_start
++                .as_ref()
++                .is_some_and(|s| now.duration_since(s.at) >= Duration::from_secs(3))
++        {
++            self.track_start = None;
+         }
++        if let Some(s) = &mut self.track_start
++            && s.needs_queue
++            && index.is_some()
++        {
++            s.needs_queue = false;
++            if queue_changed && !restarted && (s.needs_text || (!fresh_title && !fresh_artist)) {
++                s.needs_text &= !(fresh_title && fresh_artist);
++                self.pending_track = None;
++                return (None, "late-queue");
++            }
++        }
++        let advancing = self
++            .last_advance
++            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(3));
 +        let mut pending = self
 +            .pending_track
 +            .take()
 +            .filter(|p| now.duration_since(p.started) < Duration::from_secs(2));
++        // A live line already forwarded for the old index must not become
++        // the new item's snapshot. Keep a distinct cover announced with new
++        // text, or a position reset, that arrived ahead of its index.
++        if queue_changed && pending.as_ref().is_some_and(|p| p.from_previous_index()) {
++            pending = None;
++        }
 +        // Do not attach an earlier live-text fragment (and its position)
 +        // to a different title or artist that arrives before expiry.
 +        if let Some((staged, new)) = pending
@@ -9498,10 +9616,10 @@ index ac1d9de..a95d417 100644
 +                || text_changed(&staged.media_item_artist, &new.media_item_artist))
 +        {
 +            pending = None;
-         }
++        }
 +        if let Some(p) = &mut pending {
 +            p.update.deep_merge(np.clone());
-+            p.queue_changed |= queue_changed;
++            p.live |= advancing;
 +            p.restarted |= restarted;
 +        }
 +        let (base, update) = pending
@@ -9514,16 +9632,11 @@ index ac1d9de..a95d417 100644
 +            .media_item_playback_duration_in_milliseconds
 +            .zip(item.and_then(|m| m.media_item_playback_duration_in_milliseconds))
 +            .is_some_and(|(a, b)| a != 0 && b != 0 && a != b);
-+        let art = media.and_then(|m| m.media_item_artwork_file_transfer_identifier);
-+        let advancing = self
-+            .last_advance
-+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(3));
-+        let queue_changed = queue_changed || pending.as_ref().is_some_and(|p| p.queue_changed);
 +        let restarted = restarted || pending.as_ref().is_some_and(|p| p.restarted);
-+        let reason = if !title && !artist {
-+            None
-+        } else if queue_changed {
++        let reason = if queue_changed {
 +            Some("queue")
++        } else if !title && !artist {
++            None
 +        } else if duration {
 +            Some("duration")
 +        } else if title && artist && restarted {
@@ -9533,10 +9646,7 @@ index ac1d9de..a95d417 100644
 +            // playback even both text fields and the file ID can rotate.
 +            None
 +        } else if (art.is_some() && art != base.media_item_artwork_file_transfer_identifier)
-+            || (early_cover
-+                && media.is_some_and(|m| {
-+                    text_changed(&old.media_item_title, &m.media_item_title) || text_changed(&old.media_item_artist, &m.media_item_artist)
-+                }))
++            || (early_cover && (fresh_title || fresh_artist))
 +        {
 +            Some("artwork")
 +        } else if title && artist && media.is_some() {
@@ -9544,20 +9654,35 @@ index ac1d9de..a95d417 100644
 +        } else {
 +            None
 +        };
++        // The provisional title and duration can both be replaced before
++        // the artist arrives. Keep forwarding each delta, not a second reset.
++        if !queue_changed
++            && let Some(s) = &mut self.track_start
++            && s.needs_text
++            && ((title && artist) || matches!(reason, Some("artwork" | "duration")))
++        {
++            s.needs_text = !(title && artist);
++            return (None, "late-text");
++        }
 +        let Some(reason) = reason else {
-+            if title || artist || duration || queue_changed || restarted {
++            if title || artist || duration || restarted {
 +                self.pending_track = Some(pending.unwrap_or_else(|| {
 +                    Box::new(PendingTrack {
 +                        started: now,
 +                        before: old.clone(),
 +                        update: np.clone(),
-+                        queue_changed,
++                        live: advancing,
 +                        restarted,
 +                    })
 +                }));
 +            }
 +            return (None, if advancing { "continuing" } else { "unconfirmed" });
 +        };
++        self.track_start = Some(TrackStart {
++            at: now,
++            needs_queue: old_index.is_some() && index.is_none(),
++            needs_text: (queue_changed || restarted) && !(fresh_title && fresh_artist),
++        });
 +        // A distinct announcement may already have started this item's
 +        // transfer before the queue index or elapsed reset confirmed it.
 +        let previous_art = base.media_item_artwork_file_transfer_identifier;
@@ -9567,7 +9692,7 @@ index ac1d9de..a95d417 100644
 +        {
 +            m.media_item_artwork_file_transfer_identifier = art;
 +        }
-+        if advancing
++        if (advancing || queue_changed)
 +            && !restarted
 +            && let Some(p) = &mut delta.playback_attributes
 +        {
@@ -9677,24 +9802,6 @@ index ac1d9de..a95d417 100644
 -                && Some(artwork_file_transfer_id) != self.now_playing_next_cover_art
 +                .and_then(|np| np.media_item_attributes.as_ref())
 +                .is_some_and(|m| m.media_item_artwork_file_transfer_identifier.is_some());
-+        if self.identity.is_airplay_transport
-+            && self.field_logs < 24
-+            && let Some(old) = self
-+                .now_playing
-+                .as_ref()
-+                .and_then(|v| v.media_item_attributes.as_ref())
-+        {
-+            let title = media.is_some_and(|new| text_changed(&old.media_item_title, &new.media_item_title));
-+            let artist = media.is_some_and(|new| text_changed(&old.media_item_artist, &new.media_item_artist));
-+            let album = media.is_some_and(|new| text_changed(&old.media_item_album_title, &new.media_item_album_title));
-+            if title || artist || album || changed {
-+                self.field_logs += 1;
-+                log::info!(
-+                    "Now Playing: 0x5001 text changed title={title} artist={artist} album={album} track_change={changed} reason={reason} artwork_id={}",
-+                    art.is_some()
-+                );
-+            }
-+        }
 +        if changed {
 +            self.last_advance = change
 +                .as_ref()
@@ -9702,6 +9809,38 @@ index ac1d9de..a95d417 100644
 +                .and_then(|p| p.playback_elapsed_time_in_milliseconds)
 +                .map(|_| Instant::now());
 +            self.track_number = self.track_number.saturating_add(1);
++        }
++        if self.identity.is_airplay_transport {
++            let decision = changed || matches!(reason, "late-queue" | "late-text");
++            let (counter, limit) = if decision {
++                (self.decision_logs.entry(reason).or_default(), 12)
++            } else {
++                (&mut self.field_logs, 24)
++            };
++            if *counter < limit {
++                let pair = self
++                    .now_playing
++                    .as_ref()
++                    .and_then(|v| v.media_item_attributes.as_ref())
++                    .zip(media);
++                let title = pair.is_some_and(|(old, new)| text_changed(&old.media_item_title, &new.media_item_title));
++                let artist = pair.is_some_and(|(old, new)| text_changed(&old.media_item_artist, &new.media_item_artist));
++                let album = pair.is_some_and(|(old, new)| text_changed(&old.media_item_album_title, &new.media_item_album_title));
++                if title || artist || album || decision {
++                    *counter += 1;
++                    log::info!(
++                        "Now Playing: 0x5001 text changed title={title} artist={artist} album={album} track_change={changed} reason={reason} track={} artwork_id={} index={} elapsed={}",
++                        self.track_number,
++                        art.is_some(),
++                        np.playback_attributes
++                            .as_ref()
++                            .is_some_and(|p| p.playback_queue_index.is_some()),
++                        np.playback_attributes
++                            .as_ref()
++                            .is_some_and(|p| p.playback_elapsed_time_in_milliseconds.is_some())
++                    );
++                }
++            }
 +        }
 +        // FileTransfer and Control are independent sessions. Only the next
 +        // matching announcement may claim an early, explicitly typed cover.
@@ -9773,7 +9912,7 @@ index ac1d9de..a95d417 100644
 +            latest.media_item_attributes = None;
 +            if let Some(playback) = latest.playback_attributes.as_mut() {
 +                playback.playback_elapsed_time_in_milliseconds = None;
-+            }
+             }
 +        }
 +        let delta = change.unwrap_or_else(|| np.clone());
 +        latest.deep_merge(delta.clone());
@@ -9790,7 +9929,7 @@ index ac1d9de..a95d417 100644
 +                self.publish(CarPlayServerSessionEventTx::CoverArt(early.ticket));
 +            } else {
 +                self.art_ticket = Some(early.ticket);
-             }
++            }
 +        }
 +    }
 
@@ -9912,7 +10051,7 @@ index ac1d9de..a95d417 100644
      }
 
      pub fn new(
-@@ -218,6 +594,30 @@ impl CarPlayServerSession {
+@@ -218,6 +685,30 @@ impl CarPlayServerSession {
          Self,
          mpsc::UnboundedSender<CarPlayServerSessionEventRx>,
          mpsc::UnboundedReceiver<CarPlayServerSessionEventTx>,
@@ -9943,7 +10082,7 @@ index ac1d9de..a95d417 100644
      ) {
          let (events_tx0, events_rx0) = mpsc::unbounded();
          let (events_tx1, events_rx1) = mpsc::unbounded();
-@@ -225,17 +625,31 @@ impl CarPlayServerSession {
+@@ -225,17 +716,33 @@ impl CarPlayServerSession {
          (
              Self {
                  mfi,
@@ -9955,6 +10094,7 @@ index ac1d9de..a95d417 100644
                  now_playing: None,
 -                now_playing_summary: NowPlayingSummary::default(),
 +                pending_track: None,
++                track_start: None,
 +                last_advance: None,
                  now_playing_next_cover_art: None,
 -                cover_art_transfer_start: None,
@@ -9964,6 +10104,7 @@ index ac1d9de..a95d417 100644
 +                early_art: None,
 +                art_logs: 0,
 +                field_logs: 0,
++                decision_logs: Default::default(),
 +                track_number: 1,
 +                subscriptions_started: false,
 +                identification_queued: false,
@@ -9978,7 +10119,7 @@ index ac1d9de..a95d417 100644
              },
              events_tx0,
              events_rx1,
-@@ -267,6 +681,9 @@ impl CarPlayServerSession {
+@@ -267,6 +774,9 @@ impl CarPlayServerSession {
              out
          }
 
@@ -9988,7 +10129,7 @@ index ac1d9de..a95d417 100644
          let wants_tx = [
              (
                  true,
-@@ -276,16 +693,21 @@ impl CarPlayServerSession {
+@@ -276,16 +786,21 @@ impl CarPlayServerSession {
                      SetNowPlayingInformation::PACKET_ID,
                      StartCallStateUpdates::PACKET_ID,
                      StopCallStateUpdates::PACKET_ID,
@@ -10015,7 +10156,7 @@ index ac1d9de..a95d417 100644
                  &[
                      StartPowerUpdates::PACKET_ID,
                      StopPowerUpdates::PACKET_ID,
-@@ -294,22 +716,16 @@ impl CarPlayServerSession {
+@@ -294,22 +809,16 @@ impl CarPlayServerSession {
              ),
              /* Illegal if Wi-Fi capability is not declared */
              (
@@ -10043,7 +10184,7 @@ index ac1d9de..a95d417 100644
              /* Illegal if GPS is not declared */
              (
                  identity.has_gps,
-@@ -325,14 +741,18 @@ impl CarPlayServerSession {
+@@ -325,14 +834,18 @@ impl CarPlayServerSession {
              ),
              /* Illegal if Wi-Fi capability is not declared */
              (
@@ -10064,7 +10205,7 @@ index ac1d9de..a95d417 100644
          id.maximum_current_drawn_from_device = 0u16;
          id.supported_language = vec!["en".into()];
          id.current_language = "en".into();
-@@ -358,29 +778,33 @@ impl CarPlayServerSession {
+@@ -358,29 +871,33 @@ impl CarPlayServerSession {
              });
          }
 
@@ -10117,7 +10258,7 @@ index ac1d9de..a95d417 100644
              id.wireless_car_play_transport_component = vec![WirelessCarPlayTransportComponent {
                  transport_component_identifier: 2,
                  transport_component_name: "IAP2-Wireless".into(),
-@@ -394,6 +818,9 @@ impl CarPlayServerSession {
+@@ -394,6 +911,9 @@ impl CarPlayServerSession {
      }
 
      pub fn wifi(identity: &CarPlaySessionIdentity) -> Option<AccessoryWiFiConfigurationInformation> {
@@ -10127,7 +10268,7 @@ index ac1d9de..a95d417 100644
          let wifi_ssid = identity.wifi_ssid.clone()?;
 
          Some(AccessoryWiFiConfigurationInformation {
-@@ -411,34 +838,150 @@ impl CarPlayServerSession {
+@@ -411,34 +931,150 @@ impl CarPlayServerSession {
 
  #[async_trait]
  impl CsmSession for CarPlayServerSession {
@@ -10289,7 +10430,7 @@ index ac1d9de..a95d417 100644
          // if let Some(_) = packet.cast::<IdentificationAccepted>() {
          //     _handle.send(&PowerSourceUpdate {
          //         available_current_for_device: Some(1000),
-@@ -447,36 +990,59 @@ impl CsmSession for CarPlayServerSession {
+@@ -447,36 +1083,59 @@ impl CsmSession for CarPlayServerSession {
          // }
 
          if let Some(np) = packet.cast::<NowPlayingUpdate>() {
@@ -10313,16 +10454,16 @@ index ac1d9de..a95d417 100644
 +            && self.id.wants_rx(CallStateUpdate::PACKET_ID)
 +        {
 +            self.publish(CarPlayServerSessionEventTx::CallState(call_state.clone()));
-+        }
-+
+         }
+
+-        if let Some(start_location) = packet.cast::<StartLocationInformation>() {
 +        if let Some(dev_info) = packet.cast::<DeviceInformationUpdate>()
 +            && self.id.wants_rx(DeviceInformationUpdate::PACKET_ID)
 +            && let Some(name) = dev_info.device_name.as_ref().filter(|n| !n.is_empty())
 +        {
 +            self.publish(CarPlayServerSessionEventTx::DeviceName(name.clone()));
-         }
-
--        if let Some(start_location) = packet.cast::<StartLocationInformation>() {
++        }
++
 +        if self.identity.has_gps
 +            && let Some(start_location) = packet.cast::<StartLocationInformation>()
 +        {
@@ -10368,7 +10509,7 @@ index ac1d9de..a95d417 100644
              debug!("Handled auth");
              return Ok(());
          }
-@@ -484,9 +1050,35 @@ impl CsmSession for CarPlayServerSession {
+@@ -484,9 +1143,35 @@ impl CsmSession for CarPlayServerSession {
          let mut accepted = false;
          let mut responded_to_wifi = false;
 
@@ -10405,7 +10546,7 @@ index ac1d9de..a95d417 100644
              return Ok(());
          }
 
-@@ -494,9 +1086,936 @@ impl CsmSession for CarPlayServerSession {
+@@ -494,9 +1179,1182 @@ impl CsmSession for CarPlayServerSession {
              && ClientSessionHelper::handle_wifi(&packet, _handle.clone(), &mut responded_to_wifi, wifi).await?
          {
              debug!("Handled wifi");
@@ -10930,6 +11071,252 @@ index ac1d9de..a95d417 100644
 +                .as_deref(),
 +            Some("B")
 +        );
++    }
++
++    fn update(title: Option<&str>, artist: Option<&str>, index: Option<u32>, elapsed: Option<u32>, file: Option<u8>) -> NowPlayingUpdate {
++        NowPlayingUpdate {
++            media_item_attributes: (title.is_some() || artist.is_some() || file.is_some()).then(|| NowPlayingUpdateMediaItemAttributes {
++                media_item_title: title.map(str::to_owned),
++                media_item_artist: artist.map(str::to_owned),
++                media_item_album_title: artist.map(str::to_owned),
++                media_item_artwork_file_transfer_identifier: file,
++                ..Default::default()
++            }),
++            playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
++                playback_queue_index: index,
++                playback_elapsed_time_in_milliseconds: elapsed,
++                ..Default::default()
++            }),
++        }
++    }
++
++    #[tokio::test]
++    async fn queue_and_late_details_change_tracks_once_even_without_progress() {
++        let (link, _drain) = AsyncClient::new(false, CsmRemote::AirPlay, Box::new(CsmSessionCallbacks::noop()));
++        let handle = link.handle();
++        for split in [false, true] {
++            let (mut session, _, mut events) = CarPlayServerSession::new(
++                None,
++                CarPlaySessionIdentity {
++                    is_airplay_transport: true,
++                    ..Default::default()
++                },
++            );
++            session.subscriptions_started = true;
++            session.on_now_playing(&update(Some("A"), Some("one"), Some(1), Some(12000), Some(128)), &handle);
++            let draft = update(Some("line"), Some("one"), None, Some(13000), None);
++            session.on_now_playing(&draft, &handle);
++            session.last_advance = Some(Instant::now() - Duration::from_secs(4));
++            session.on_now_playing(&update(None, None, Some(2), None, None), &handle);
++            assert_eq!(session.track_number, 2);
++            assert!(
++                session
++                    .now_playing
++                    .as_ref()
++                    .unwrap()
++                    .media_item_attributes
++                    .is_none()
++            );
++            let mut draft = update(Some("draft"), Some("one"), None, None, None);
++            draft
++                .media_item_attributes
++                .as_mut()
++                .unwrap()
++                .media_item_playback_duration_in_milliseconds = Some(60000);
++            session.on_now_playing(&draft, &handle);
++            session.on_now_playing(&update(None, None, None, None, Some(129)), &handle);
++            let fresh = session.art_wait.unwrap();
++            if split {
++                let mut title = update(Some("B"), None, None, Some(730), None);
++                title
++                    .media_item_attributes
++                    .as_mut()
++                    .unwrap()
++                    .media_item_playback_duration_in_milliseconds = Some(90000);
++                session.on_now_playing(&title, &handle);
++                session.on_now_playing(&update(None, Some("two"), None, None, None), &handle);
++            } else {
++                session.on_now_playing(&update(Some("B"), Some("two"), None, None, None), &handle);
++            }
++            assert_eq!(session.track_number, 2);
++            assert_eq!(session.art_wait, Some(fresh));
++            let latest = session.now_playing.as_ref().unwrap();
++            let item = latest.media_item_attributes.as_ref().unwrap();
++            assert_eq!(item.media_item_title.as_deref(), Some("B"));
++            assert_eq!(item.media_item_artist.as_deref(), Some("two"));
++            assert_eq!(item.media_item_album_title.as_deref(), Some("two"));
++            assert_eq!(
++                latest
++                    .playback_attributes
++                    .as_ref()
++                    .unwrap()
++                    .playback_elapsed_time_in_milliseconds,
++                split.then_some(730)
++            );
++            let mut changes = 0;
++            while let Some(event) = events.next().now_or_never().flatten() {
++                if let CarPlayServerSessionEventTx::CoverArtInvalidated { track_changed: true } = event {
++                    changes += 1;
++                }
++            }
++            assert_eq!(changes, 1);
++            session.on_now_playing(&update(None, None, Some(3), None, None), &handle);
++            assert_eq!(session.track_number, 3);
++            assert!(!session.pending_art.lock().unwrap().is_current(fresh.0));
++            assert!(session.art_wait.is_none());
++            session.on_now_playing(&update(Some("D"), Some("four"), Some(4), None, Some(129)), &handle);
++            assert_eq!(session.track_number, 4);
++            assert_ne!(session.art_wait.unwrap().0, fresh.0);
++        }
++    }
++
++    #[tokio::test]
++    async fn a_late_index_cannot_cancel_a_known_item_or_reuse_its_file_for_the_next_index() {
++        let (link, _drain) = AsyncClient::new(false, CsmRemote::AirPlay, Box::new(CsmSessionCallbacks::noop()));
++        let handle = link.handle();
++        let (mut session, _, _events) = CarPlayServerSession::new(
++            None,
++            CarPlaySessionIdentity {
++                is_airplay_transport: true,
++                ..Default::default()
++            },
++        );
++        session.subscriptions_started = true;
++        for (id, index, file) in [(41, Some(1), 128), (42, None, 129)] {
++            let mut item = update(Some("song"), Some("artist"), index, Some(500), Some(file));
++            item.media_item_attributes
++                .as_mut()
++                .unwrap()
++                .media_item_persistent_identifier = Some(id);
++            session.on_now_playing(&item, &handle);
++        }
++        let current = session.art_wait.unwrap();
++        session.on_now_playing(&update(None, None, Some(2), None, None), &handle);
++        assert_eq!(session.track_number, 2);
++        assert_eq!(session.art_wait, Some(current));
++        session.on_now_playing(&update(Some("line"), None, Some(2), Some(900), Some(130)), &handle);
++        let replacement = session.art_wait.unwrap();
++        assert_ne!(replacement.0, current.0);
++        for index in 3..=4 {
++            session.on_now_playing(&update(None, None, Some(index), None, None), &handle);
++            assert_eq!(session.track_number, index);
++            assert!(
++                session
++                    .now_playing
++                    .as_ref()
++                    .unwrap()
++                    .media_item_attributes
++                    .is_none()
++            );
++            assert!(
++                !session
++                    .pending_art
++                    .lock()
++                    .unwrap()
++                    .is_current(replacement.0)
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn restart_then_artwork_can_precede_the_queue_and_song_details_in_either_order() {
++        let (link, _drain) = AsyncClient::new(false, CsmRemote::AirPlay, Box::new(CsmSessionCallbacks::noop()));
++        let handle = link.handle();
++        for order in 0..3 {
++            let (mut session, _, _events) = CarPlayServerSession::new(
++                None,
++                CarPlaySessionIdentity {
++                    is_airplay_transport: true,
++                    ..Default::default()
++                },
++            );
++            session.subscriptions_started = true;
++            session.on_now_playing(&update(Some("A"), Some("one"), Some(1), Some(12000), Some(128)), &handle);
++            session.on_now_playing(&update(Some("line"), Some("label"), None, Some(13000), None), &handle);
++            session.on_now_playing(&update(None, None, None, Some(0), None), &handle);
++            assert_eq!(session.track_number, 2);
++            session.on_now_playing(&update(None, None, None, None, Some(129)), &handle);
++            let ticket = session.art_wait.unwrap();
++            let index = update(None, None, Some(2), None, None);
++            let mut details = update(Some("B"), Some("two"), None, Some(880), None);
++            match order {
++                0 => session.on_now_playing(&index, &handle),
++                1 => details.deep_merge(index.clone()),
++                _ => {}
++            }
++            session.on_now_playing(&details, &handle);
++            if order == 2 {
++                session.on_now_playing(&index, &handle);
++            }
++            assert_eq!(session.track_number, 2);
++            assert_eq!(session.art_wait, Some(ticket));
++            let playback = session
++                .now_playing
++                .as_ref()
++                .unwrap()
++                .playback_attributes
++                .as_ref()
++                .unwrap();
++            assert_eq!(playback.playback_queue_index, Some(2));
++            assert_eq!(playback.playback_elapsed_time_in_milliseconds, Some(880));
++            session.on_now_playing(&update(None, None, Some(3), None, None), &handle);
++            assert_eq!(session.track_number, 3);
++            assert!(!session.pending_art.lock().unwrap().is_current(ticket.0));
++        }
++    }
++
++    #[tokio::test]
++    async fn incomplete_start_does_not_mask_an_independent_change_or_extend_on_live_text() {
++        let (link, _drain) = AsyncClient::new(false, CsmRemote::AirPlay, Box::new(CsmSessionCallbacks::noop()));
++        let handle = link.handle();
++        for next in ["queue", "file", "id", "expired", "second"] {
++            let (mut session, _, _events) = CarPlayServerSession::new(None, Default::default());
++            session.on_now_playing(&update(Some("A"), Some("one"), Some(1), None, Some(128)), &handle);
++            session.on_now_playing(&update(None, None, Some(2), None, None), &handle);
++            let mut draft = update(Some("line"), Some("label"), None, None, Some(129));
++            if next == "id" {
++                draft
++                    .media_item_attributes
++                    .as_mut()
++                    .unwrap()
++                    .media_item_persistent_identifier = Some(42);
++            }
++            session.on_now_playing(&draft, &handle);
++            let mut change = update(Some("C"), Some("three"), None, None, None);
++            match next {
++                "queue" => {
++                    change
++                        .playback_attributes
++                        .as_mut()
++                        .unwrap()
++                        .playback_queue_index = Some(3)
++                }
++                "file" => {
++                    change
++                        .media_item_attributes
++                        .as_mut()
++                        .unwrap()
++                        .media_item_artwork_file_transfer_identifier = Some(130)
++                }
++                "id" => {
++                    change
++                        .media_item_attributes
++                        .as_mut()
++                        .unwrap()
++                        .media_item_persistent_identifier = Some(43)
++                }
++                "expired" => {
++                    session.track_start.as_mut().unwrap().at -= Duration::from_secs(4);
++                    session.on_now_playing(&update(Some("another line"), None, None, None, None), &handle);
++                }
++                "second" => session.on_now_playing(&update(Some("B"), Some("two"), None, None, None), &handle),
++                _ => unreachable!(),
++            }
++            assert_eq!(session.track_number, 2);
++            session.on_now_playing(&change, &handle);
++            assert_eq!(session.track_number, 3, "{next}");
++            assert_eq!(session.now_playing_next_cover_art, if next == "file" { Some(130) } else { None });
++        }
 +    }
 +
 +    #[tokio::test]
@@ -18796,15 +19183,53 @@ index 9158f29..b75cf7f 100644
          hid->ctrl_pending = false;
          hid->rx_pending = false;
      }
+diff --git a/usb/catplay_iap2_usb_host/g_iphone/gadget/libcomposite/composite.c b/usb/catplay_iap2_usb_host/g_iphone/gadget/libcomposite/composite.c
+index 9141d55..e8c0777 100644
+--- a/usb/catplay_iap2_usb_host/g_iphone/gadget/libcomposite/composite.c
++++ b/usb/catplay_iap2_usb_host/g_iphone/gadget/libcomposite/composite.c
+@@ -1655,6 +1655,13 @@ static void composite_setup_complete(struct usb_ep *ep, struct usb_request *req)
+         WARN(1, "unknown request %p\n", req);
+ }
+
++static void capabilities_complete(struct usb_ep *ep, struct usb_request *req)
++{
++    pr_info_ratelimited("iPhone: 0x53 EP0 completion: status=%d actual=%u expected=%u\n",
++                        req->status, req->actual, req->length);
++    composite_setup_complete(ep, req);
++}
++
+ static int composite_ep0_queue(struct usb_composite_dev *cdev,
+                                struct usb_request *req, gfp_t gfp_flags)
+ {
+@@ -2364,7 +2371,16 @@ int composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctr
+         }
+     try_fun_setup:
+         if (f && f->setup)
++        {
++            /* The function queues this reply itself on the shared EP0 request. */
++            bool caps = ctrl->bRequestType == (USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE) &&
++                        ctrl->bRequest == 0x53;
++            if (caps)
++                req->complete = capabilities_complete;
+             value = f->setup(f, ctrl);
++            if (caps && value < 0)
++                pr_warn_ratelimited("iPhone: 0x53 EP0 submission failed: %d\n", value);
++        }
+         else
+         {
+             struct usb_configuration *c;
 diff --git a/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c b/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c
-index b051683..3bcfff9 100644
+index b051683..4a9322a 100644
 --- a/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c
 +++ b/usb/catplay_iap2_usb_host/g_iphone/iap2_hid/iap2_hid.c
-@@ -46,6 +46,13 @@ struct iap2_hid {
+@@ -46,6 +46,16 @@ struct iap2_hid {
      struct delayed_work rx_work;
      struct hid_reports reports;
      bool rx_continuing;
 +    bool logged_first_rx;
++    bool logged_first_read;
++    bool logged_first_tx;
++    bool logged_first_in;
 +    bool logged_current_ack;
 +    bool logged_mode_reply;
 +    bool logged_hierarchy_ack;
@@ -18814,7 +19239,7 @@ index b051683..3bcfff9 100644
      struct workqueue_struct *tx_wq;
      struct mutex out_mutex;
  };
-@@ -78,8 +85,13 @@ static int iap2_hid_receive_report(struct iap2_hid *hid, struct iap2_hid_rx *rx)
+@@ -78,8 +88,13 @@ static int iap2_hid_receive_report(struct iap2_hid *hid, struct iap2_hid_rx *rx)
          return ret;
      /* Include HID padding. Only userspace knows where the iAP2 packet ends. */
      ret = hid->events->rx_data(hid->session, fragment.data, fragment.len);
@@ -18829,7 +19254,7 @@ index b051683..3bcfff9 100644
      return ret;
  }
 
-@@ -186,6 +198,48 @@ static void iap2_hid_finish_tx(struct iap2_hid_tx *tx, int status)
+@@ -186,6 +201,48 @@ static void iap2_hid_finish_tx(struct iap2_hid_tx *tx, int status)
 
      if (!req)
          return;
@@ -18878,6 +19303,44 @@ index b051683..3bcfff9 100644
      tx->req = NULL;
      tx->hid->events->tx_done(tx->hid->session, req, status);
  }
+@@ -197,6 +254,10 @@ void iap2_hid_report_complete(struct iap2_hid_report *report, int status)
+     unsigned long flags;
+
+     spin_lock_irqsave(&hid->lock, flags);
++    if (!hid->logged_first_in) {
++        hid->logged_first_in = true;
++        pr_info("iPhone HID first IN report completion: status=%d\n", status);
++    }
+     tx->status = status;
+     complete(&tx->done);
+     spin_unlock_irqrestore(&hid->lock, flags);
+@@ -274,6 +335,10 @@ static int iap2_hid_submit_tx(void *ctx, struct iap2_tx_req *req)
+     ret = hid->terminal_error;
+     if (!ret) {
+         tx->req = req;
++        if (!hid->logged_first_tx) {
++            hid->logged_first_tx = true;
++            pr_info("iPhone HID first userspace TX accepted\n");
++        }
+     }
+     spin_unlock_irqrestore(&hid->lock, flags);
+     if (ret)
+@@ -303,7 +368,14 @@ static void iap2_hid_cancel_tx(void *ctx, struct iap2_tx_req *req)
+
+ static void iap2_hid_kick_rx(void *ctx)
+ {
+-    iap2_hid_schedule_rx(ctx, 0);
++    struct iap2_hid *hid = ctx;
++
++    /* iap2_read calls kick_rx under io_mutex after consuming a full record. */
++    if (!hid->logged_first_read) {
++        hid->logged_first_read = true;
++        pr_info("iPhone HID first OUT record read by userspace\n");
++    }
++    iap2_hid_schedule_rx(hid, 0);
+ }
+
+ static void iap2_hid_stop(void *ctx, int reason)
 diff --git a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs b/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
 index 62e7596..cfab5fb 100644
 --- a/usb/catplay_iap2_usb_host/src/carplay_phone_gadget.rs
